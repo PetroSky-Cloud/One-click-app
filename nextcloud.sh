@@ -156,12 +156,14 @@ echo -e ${DEF}
 
 while true; do
     echo
-    printf "${YEL}Please enter Domain Name, or hit enter for insecure installation: ${DEF}"
+    printf "${YEL}Please enter Domain Name (required for Nextcloud): ${DEF}"
     read DOMAIN
 
+    # Nextcloud's own setup refuses an IP address, so there is no installation without a domain.
     if [ -z "$DOMAIN" ]; then
-        echo -e "${GRN}Proceeding without TLS (HTTP only)${DEF}"
-        break
+        echo -e "${RED}Nextcloud cannot be set up without a domain name: its setup does not accept an IP address.${DEF}"
+        echo -e "${YEL}Point a domain or subdomain to this server (A record to ${MYIP}), then enter it here.${DEF}"
+        continue
     fi
 
     echo -e "${BLU}Checking DNS for ${DOMAIN}...${DEF}"
@@ -177,15 +179,10 @@ while true; do
     else
         echo -e "${RED}ERROR: Domain '${DOMAIN}' does not resolve to any IP address.${DEF}"
         echo -e "${YEL}Please ensure DNS is configured correctly, then try again.${DEF}"
-        echo -e "${YEL}Or press Enter to skip TLS and use HTTP only.${DEF}"
     fi
 done
 
-if [ "$DOMAIN" = "" ]; then
-    echo "installing without certificates and proper TLS termination"
-else
-    curl -s https://raw.githubusercontent.com/PetroSky-Cloud/One-click-app/main/caddy.sh | bash -s -- $DOMAIN 11000 false
-fi
+curl -s https://raw.githubusercontent.com/PetroSky-Cloud/One-click-app/main/caddy.sh | bash -s -- $DOMAIN 11000 false
 
 oca_install_docker
 
@@ -198,11 +195,8 @@ EOF
 systemctl  daemon-reload
 systemctl  restart  docker.service
 
-if [ -n "$DOMAIN" ]; then
-    APACHE_BINDING="127.0.0.1"
-else
-    APACHE_BINDING="0.0.0.0"
-fi
+# Caddy serves Nextcloud through TLS; Nextcloud's own port stays local.
+APACHE_BINDING="127.0.0.1"
 
 sudo docker rm -f nextcloud-aio-mastercontainer > /dev/null 2>&1
 sudo docker run -d \
@@ -224,13 +218,8 @@ sleep 20
 
 MYIP=$(oca_public_ip)
 
-if [ -n "$DOMAIN" ]; then
-    ACCESS_URL="https://${DOMAIN}"
-    AIO_URL="https://${MYIP}:8080"
-else
-    ACCESS_URL="http://${MYIP}:11000"
-    AIO_URL="https://${MYIP}:8080"
-fi
+ACCESS_URL="https://${DOMAIN}"
+AIO_URL="https://${MYIP}:8080"
 
 echo
 echo -e "${GRN}========================================================================${DEF}"
