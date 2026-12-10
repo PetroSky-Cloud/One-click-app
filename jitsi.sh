@@ -226,7 +226,11 @@ mkdir -p /opt/jitsi
 cd /opt/jitsi
 
 echo -e ${BLU} "Downloading Jitsi Docker Compose..." ${DEF}
-wget -q -O jitsi.zip $(wget -q -O - https://api.github.com/repos/jitsi/docker-jitsi-meet/releases/latest | grep zip | cut -d\" -f4)
+# Fixed upstream release: the config folders prepared below must match the release's layout.
+# To move to a newer release: change the tag, check upstream's folder steps, run the smoke test, then commit.
+JITSI_RELEASE=stable-11509-2
+wget -q -O jitsi.zip "https://github.com/jitsi/docker-jitsi-meet/zipball/${JITSI_RELEASE}" \
+    || oca_fail "Jitsi could not be downloaded from GitHub"
 unzip -q jitsi.zip
 cd jitsi-docker-jitsi-meet*
 
@@ -247,7 +251,14 @@ EOF
 
 echo -e ${BLU} "Generating passwords..." ${DEF}
 ./gen-passwords.sh
-mkdir -p ~/.jitsi-meet-cfg/{web,transcripts,prosody/config,prosody/prosody-plugins-custom,jicofo,jvb,jigasi,jibri}
+# Since stable-11146 the containers run as uid 1000 and refuse to start if a folder they write to is
+# missing or root-owned (as Docker would create it). Upstream's handbook steps for this layout:
+mkdir -p ~/.jitsi-meet-cfg/{web,prosody/config,prosody/prosody-plugins-custom,jicofo,jvb,jigasi,jibri,transcriber} \
+    && mkdir -p ~/.jitsi-meet-cfg/storage/{jibri,prosody,transcripts,web} \
+    && mkdir -p ~/.jitsi-meet-cfg/tmp/{web-crontabs,web-load-test} \
+    && chmod 777 ~/.jitsi-meet-cfg/storage/{jibri,prosody,transcripts,web} \
+    && chmod 777 ~/.jitsi-meet-cfg/tmp/{web-crontabs,web-load-test} \
+    || oca_fail "The Jitsi config folders could not be created in ~/.jitsi-meet-cfg"
 
 echo -e ${BLU} "Starting Jitsi Meet..." ${DEF}
 docker compose -f docker-compose.yml -f jigasi.yml up -d || oca_fail "jitsi did not start (docker compose up failed)"
