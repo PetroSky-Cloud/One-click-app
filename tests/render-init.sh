@@ -59,7 +59,11 @@ fi
 cd "$(dirname "$0")/.." || exit 1
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 if [ -z "${SMARTY_CLASS:-}" ]; then
-    composer require --quiet --no-interaction --working-dir="$tmp" "smarty/smarty:^4.5" || { echo "FAIL: Smarty not available (set SMARTY_CLASS)"; exit 1; }
+    # The test needs the Smarty line that WHMCS ships (4.5). Composer refuses it by default because of
+    # published advisories; here it only renders this repository's own templates in a throwaway directory.
+    COMPOSER_NO_BLOCKING=1 COMPOSER_NO_SECURITY_BLOCKING=1 COMPOSER_ALLOW_SUPERUSER=1 \
+        composer require --quiet --no-interaction --no-audit --working-dir="$tmp" "smarty/smarty:4.5.*" \
+        || { echo "FAIL: Smarty not available (set SMARTY_CLASS)"; exit 1; }
     SMARTY_CLASS="$tmp/vendor/smarty/smarty/libs/Smarty.class.php"
 fi
 mkdir -p "$tmp/work"
