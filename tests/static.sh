@@ -32,6 +32,10 @@ for f in *.sh; do
     grep -q '^OCA_APP_DIR=' "$f" || note "$f: OCA_APP_DIR not set"
     sed -n '/^# >>> oca-common/,/^# <<< oca-common/p' "$f" | cmp -s - lib/common.sh || note "$f: common block differs from lib/common.sh (run tools/sync-common.sh)"
     grep -q '^oca_done$' "$f" || note "$f: does not end the installation with oca_done"
+    grep -q '^OCA_APP_DIR=..*' "$f" || note "$f: OCA_APP_DIR is empty (an install made before the guard existed would not be recognised)"
+    grep -q 'One-click-app/main/caddy.sh' "$f" && note "$f: sets up Caddy without oca_caddy"
+    grep -n -E '=\$\(oca_secret |\$\(oca_secret ' "$f" | grep -v '^[0-9]*:    value=\|oca_value=' | grep -q . && note "$f: uses oca_secret without the empty check (use oca_secret_var)"
+    grep -q -E 'systemctl (re)?start [a-z0-9.-]+ \|\| oca_fail' "$f" && note "$f: checks a service start by exit code only (use oca_service_start)"
     grep -q 'One-click-app/main/docker.sh' "$f" && note "$f: installs Docker without oca_install_docker"
     grep -n 'profile\.d/install\.sh' "$f" | grep -v 'OCA_TRIGGER=' | grep -q . && note "$f: touches the first-login trigger directly"
 done
@@ -43,6 +47,7 @@ cp -r init "$tmp/init-before" && bash tools/gen-init.sh && diff -rq init "$tmp/i
 [ -e init/stirling-pdf-test.sh ] && note "init/stirling-pdf-test.sh is back (old-style test template)"
 
 # Fixes that must not come back.
+grep -n 'apt-get' hermes-agent.sh | grep -v 'apt_wait\|^[0-9]*:#\|DPkg::Lock' | grep -q . && note "hermes-agent.sh: apt-get called without the lock wait (apt_wait)"
 grep -q -- '--name "\${ADMIN_FULLNAME}"' gitea.sh && note "gitea.sh: --name together with --username (Gitea refuses the pair)"
 grep -q 'setup_22' clawdbot.sh && note "clawdbot.sh: Node.js 22 (OpenClaw needs 24.16 or newer)"
 grep -q '^RC_COMPOSE_FILES=.*compose.nats.yml' rocketchat.sh || note "rocketchat.sh: compose.nats.yml is not in the compose file set"

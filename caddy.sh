@@ -95,5 +95,6 @@ systemctl  restart caddy.service > /dev/null  2>&1
 if systemctl is-active --quiet caddy.service; then
     echo -e ${BLU} Caddy server is successfully installed on $DOMAIN with upstream 127.0.0.1:${PORT} ${DEF}
 else
-    echo -e ${RED} "WARNING: Caddy service failed to start - check: journalctl -u caddy" ${DEF}
+    echo -e ${RED} "ERROR: Caddy service failed to start - check: journalctl -u caddy" ${DEF}
+    exit 1
 fi

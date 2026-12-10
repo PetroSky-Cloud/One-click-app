@@ -19,7 +19,12 @@ HOW AN INSTALLER BEHAVES
   can be started again: log in again as root, or run it again.
 - It runs once at a time, and not again over a finished installation.
 - Generated passwords are kept in /var/lib/oca/<app>.secrets and reused on a retry.
-- To reinstall from scratch: remove the install path and /var/lib/oca/<app>.* first.
+- To reinstall from scratch: first remove the existing installation together with its data.
+  For Docker apps that includes the volumes (cd <install path> && docker compose down -v):
+  they hold the old passwords, and a new install would generate new ones. Then remove the
+  install path and /var/lib/oca/<app>.*
+- Piped into bash (curl ... | bash) an installer continues from a temporary file, so its
+  questions are answered from the terminal.
 - Apps cloned from an upstream repository (Supabase, Dify, Rocket.Chat) use a fixed
   upstream version noted in the script; test before raising it (tests/smoke).
 

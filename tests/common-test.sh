@@ -171,6 +171,78 @@ EOF
 bash "$T/fake.sh" >/dev/null 2>&1
 check "9 oca_git_at fetches a tag and a commit" '[ "$(git -C "$T/co-tag" rev-parse HEAD 2>/dev/null)" = "$sha1" ] && [ "$(git -C "$T/co-sha" rev-parse HEAD 2>/dev/null)" = "$sha2" ]'
 
+# 13. A secret that cannot be generated stops the installation instead of leaving an empty password.
+reset_state
+make_fake <<'EOF'
+oca_secret_var GOOD echo abc
+echo "good=$GOOD"
+oca_secret_var BAD false
+touch /tmp/t/canary
+EOF
+out=$(bash "$T/fake.sh" 2>&1); rc=$?
+check "13 oca_secret_var sets the variable and stops on an empty secret" '[ "$rc" -eq 1 ] && [[ "$out" == *"good=abc"* ]] && [[ "$out" == *"Could not generate"* ]] && [ ! -e "$T/canary" ]' "rc=$rc out=$out"
+
+# 14. Piped into bash on a terminal (curl ... | bash): questions are answered from the terminal, not with script lines.
+reset_state
+make_fake <<'EOF'
+printf 'Question: '
+read ANSWER
+echo "got=[$ANSWER]"
+EOF
+out=$(printf 'typed\n' | script -qec "cat $T/fake.sh | bash" /dev/null 2>&1)
+check "14 piped into bash, prompts read the terminal" '[[ "$out" == *"got=[typed]"* ]]' "$(echo "$out" | tr -d '\r' | tail -n 2)"
+
+# 15. The reinstall hint mentions the data volumes (they hold the old passwords).
+reset_state
+make_fake <<'EOF'
+oca_done
+EOF
+bash "$T/fake.sh" >/dev/null 2>&1; out=$(bash "$T/fake.sh" 2>&1)
+check "15 reinstall hint names the Docker volumes" '[[ "$out" == *"olumes"* ]]' "$out"
+
+# 16. The TLS proxy must be running after its setup, otherwise the installation stops.
+cat > "$T/bin/systemctl" <<'EOF'
+#!/bin/bash
+case "$*" in *is-active*) [ -f /tmp/t/unit-ok ] && exit 0; exit 3 ;; esac
+exit 0
+EOF
+chmod +x "$T/bin/systemctl"
+echo 'exit 0' > "$T/src/caddy.sh"
+make_fake <<'EOF'
+oca_caddy example.org 3000 false
+touch /tmp/t/canary
+EOF
+reset_state; rm -f "$T/unit-ok"
+bash "$T/fake.sh" >/dev/null 2>&1; rc=$?
+check "16 oca_caddy stops when Caddy is not running" '[ "$rc" -eq 1 ] && [ ! -e "$T/canary" ]' "rc=$rc"
+reset_state; touch "$T/unit-ok"
+bash "$T/fake.sh" >/dev/null 2>&1; rc=$?
+check "16b oca_caddy continues when Caddy runs" '[ "$rc" -eq 0 ] && [ -e "$T/canary" ]' "rc=$rc"
+
+# 17. A service that is not running shortly after its start stops the installation.
+make_fake <<'EOF'
+sleep() { :; }
+oca_service_start demo.service
+touch /tmp/t/canary
+EOF
+reset_state; rm -f "$T/unit-ok"
+bash "$T/fake.sh" >/dev/null 2>&1; rc=$?
+check "17 oca_service_start stops when the service died" '[ "$rc" -eq 1 ] && [ ! -e "$T/canary" ]' "rc=$rc"
+reset_state; touch "$T/unit-ok"
+bash "$T/fake.sh" >/dev/null 2>&1; rc=$?
+check "17b oca_service_start continues when the service runs" '[ "$rc" -eq 0 ] && [ -e "$T/canary" ]' "rc=$rc"
+rm -f "$T/bin/systemctl"
+
+# 18. hermes-agent.sh (own framework, no common block): a second run while the first is working stops at once.
+printf '#!/bin/bash\nsleep 6\nexit 1\n' > "$T/bin/apt-get"; chmod +x "$T/bin/apt-get"
+rm -f /run/oca-hermes-agent.pid
+bash /repo/hermes-agent.sh > /dev/null 2>&1 & first=$!
+sleep 2
+out=$(bash /repo/hermes-agent.sh 2>&1); rc=$?
+wait "$first"
+check "18 hermes: second run during the first stops with a message" '[ "$rc" -ne 0 ] && [[ "$out" == *"already running"* ]]' "rc=$rc out=$(echo "$out" | tail -n 2)"
+rm -f "$T/bin/apt-get" /var/log/hermes-install.log
+
 # Hold one of apt's locks for a while, the way the automatic updates do right after first boot.
 hold_lock() { python3 -c "import fcntl,sys,time; f=open(sys.argv[1],'w'); fcntl.lockf(f,fcntl.LOCK_EX); time.sleep(int(sys.argv[2]))" "$1" "$2" & sleep 1; }
 

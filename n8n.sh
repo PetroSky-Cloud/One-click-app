@@ -13,6 +13,17 @@ if [ -n "${BASH_VERSION:-}" ] && [ -n "${BASH_SOURCE:-}" ] && [ "${BASH_SOURCE}"
     return $?
 fi
 
+# Piped into bash (curl ... | bash): standard input is this script, so every question below would be
+# answered with the next script line. Continue from a temporary file with the terminal as input.
+if [ -z "${BASH_SOURCE:-}" ] && [ ! -t 0 ] && { : < /dev/tty; } 2> /dev/null; then
+    oca_self=$(mktemp) || exit 1
+    { printf 'OCA_APP=%q\nOCA_APP_DIR=%q\n' "$OCA_APP" "${OCA_APP_DIR:-}"; cat; } > "$oca_self"
+    bash "$oca_self" < /dev/tty
+    oca_rc=$?
+    rm -f "$oca_self"
+    exit "$oca_rc"
+fi
+
 OCA_BASE_URL="${OCA_BASE_URL:-https://raw.githubusercontent.com/PetroSky-Cloud/One-click-app/main}"
 OCA_STATE=/var/lib/oca
 OCA_TRIGGER=/etc/profile.d/install.sh
@@ -36,6 +47,15 @@ oca_secret() {
         ( umask 077; printf '%s=%s\n' "$name" "$value" >> "$file" )
     fi
     printf '%s\n' "$value"
+}
+
+# oca_secret_var <NAME> <command...>: oca_secret, stored in the shell variable NAME. Stops the
+# installation when no value could be generated: an empty password must never be used.
+oca_secret_var() {
+    local oca_value
+    oca_value=$(oca_secret "$@") || true
+    [ -n "$oca_value" ] || oca_fail "Could not generate the secret $1"
+    printf -v "$1" '%s' "$oca_value"
 }
 
 # Print this server's public IPv4. Falls back to the first local address; prints YOUR_SERVER_IP and returns 1 if none.
@@ -75,6 +95,20 @@ oca_install_docker() {
     curl -fsSL "$OCA_BASE_URL/docker.sh" | bash
     docker compose version > /dev/null 2>&1 \
         || oca_fail "Docker could not be installed. Details: /var/log/oca-docker-install.log"
+}
+
+# Set up the TLS proxy (caddy.sh <domain> <port> <upstream uses https>) and stop if it is not running
+# afterwards: behind a domain the app listens on 127.0.0.1 only and would be reachable from nowhere.
+oca_caddy() {
+    curl -fsSL "$OCA_BASE_URL/caddy.sh" | bash -s -- "$@"
+    systemctl is-active --quiet caddy.service || oca_fail "The TLS proxy (Caddy) could not be set up for $1"
+}
+
+# Restart a systemd service and stop if it is not running a few seconds later. (systemd reports
+# success as soon as the process was started, even when it exits at once.)
+oca_service_start() {
+    systemctl restart "$1" && sleep 5 && systemctl is-active --quiet "$1" \
+        || oca_fail "The service $1 did not start. Details: journalctl -u $1"
 }
 
 # oca_set_env <file> <KEY> <value>: replace the KEY= line or append it. Safe for any characters in the value.
@@ -122,7 +156,8 @@ trap 'rm -f "$oca_lock"' EXIT
 if [ -f "$OCA_STATE/$OCA_APP.installed" ] \
     || { [ -n "${OCA_APP_DIR:-}" ] && [ -e "$OCA_APP_DIR" ] && [ ! -f "$OCA_STATE/$OCA_APP.started" ]; }; then
     echo "$OCA_APP is already installed on this server. See /root/README.txt."
-    [ -n "${OCA_APP_DIR:-}" ] && echo "To install again from scratch, remove $OCA_APP_DIR and $OCA_STATE/$OCA_APP.* first."
+    echo "To install again from scratch, first remove the existing installation together with its data"
+    echo "(for Docker apps also the volumes: they hold the old passwords), then remove $OCA_STATE/$OCA_APP.*"
     rm -f "$OCA_TRIGGER"
     exit 0
 fi
@@ -188,13 +223,15 @@ cd /opt/n8n
 
 if [ -n "$DOMAIN" ]; then
     echo -e ${BLU} "Setting up Caddy reverse proxy with TLS..." ${DEF}
-    curl -s https://raw.githubusercontent.com/PetroSky-Cloud/One-click-app/main/caddy.sh | bash -s -- $DOMAIN 5678 false
+    oca_caddy $DOMAIN 5678 false
 fi
 
 export POSTGRES_USER=n8nadmin
-export POSTGRES_PASSWORD=$(oca_secret POSTGRES_PASSWORD uuidgen)
+oca_secret_var POSTGRES_PASSWORD uuidgen
+export POSTGRES_PASSWORD
 export POSTGRES_NON_ROOT_USER=n8n
-export POSTGRES_NON_ROOT_PASSWORD=$(oca_secret POSTGRES_NON_ROOT_PASSWORD uuidgen)
+oca_secret_var POSTGRES_NON_ROOT_PASSWORD uuidgen
+export POSTGRES_NON_ROOT_PASSWORD
 export POSTGRES_DB=n8n
 
 cat > .env <<-EOF
