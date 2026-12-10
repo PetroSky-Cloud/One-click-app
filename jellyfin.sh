@@ -193,12 +193,19 @@ if [ -e /dev/dri ]; then
     DEVICE_ARGS="--device /dev/dri:/dev/dri"
 fi
 
+# Behind a domain Caddy serves Jellyfin through TLS; the plain HTTP port stays local.
+if [ -n "$DOMAIN" ]; then
+    PUBLISH_FLAG="127.0.0.1:8096:8096"
+else
+    PUBLISH_FLAG="8096:8096"
+fi
+
 cat > /opt/jellyfin/run.sh << EOF
 #!/bin/bash
 docker run -d \\
     --name jellyfin \\
     --restart=unless-stopped \\
-    -p 8096:8096 \\
+    -p ${PUBLISH_FLAG} \\
     -v /opt/jellyfin/config:/config \\
     -v /opt/jellyfin/cache:/cache \\
     -v /media:/media \\
