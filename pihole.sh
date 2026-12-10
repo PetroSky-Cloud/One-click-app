@@ -181,6 +181,21 @@ while true; do
     fi
 done
 
+# A DNS server that answers everyone on the internet gets abused for attacks on others.
+# Pi-hole therefore answers only the addresses listed here; the list can be changed later.
+echo
+echo -e "${BLU}Which addresses may use this server for DNS? (your home or office public IP)${DEF}"
+while true; do
+    printf "${YEL}IPv4 addresses or ranges, space separated (e.g. 203.0.113.5 198.51.100.0/24), or Enter to add them later: ${DEF}"
+    read DNS_CLIENTS
+    DNS_CLIENTS_BAD=""
+    for entry in $DNS_CLIENTS; do
+        [[ "$entry" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$ ]] || DNS_CLIENTS_BAD="$entry"
+    done
+    [ -z "$DNS_CLIENTS_BAD" ] && break
+    echo -e "${RED}ERROR: '${DNS_CLIENTS_BAD}' is not an IPv4 address or range.${DEF}"
+done
+
 echo -e ${BLU} "Installing Docker..." ${DEF}
 oca_install_docker
 
@@ -205,13 +220,16 @@ services:
     container_name: pihole
     restart: unless-stopped
     ports:
-      - "53:53/tcp"
-      - "53:53/udp"
-      - "8080:80/tcp"
+      - "0.0.0.0:53:53/tcp"
+      - "0.0.0.0:53:53/udp"
+      - "127.0.0.1:8080:80/tcp"
     environment:
       TZ: 'UTC'
       FTLCONF_webserver_api_password: '${WEBPASSWORD}'
       FTLCONF_dns_upstreams: '1.1.1.1;8.8.8.8'
+      # Queries arrive through Docker's port forwarding, so Pi-hole must accept non-local sources.
+      # Who may reach port 53 at all is decided by /opt/pihole/dns-allow.sh.
+      FTLCONF_dns_listeningMode: 'all'
     volumes:
       - ./etc-pihole:/etc/pihole
       - ./etc-dnsmasq.d:/etc/dnsmasq.d
@@ -223,6 +241,57 @@ if [ -n "$DOMAIN" ]; then
     echo -e ${BLU} "Setting up Caddy reverse proxy with TLS..." ${DEF}
     curl -s https://raw.githubusercontent.com/PetroSky-Cloud/One-click-app/main/caddy.sh | bash -s -- $DOMAIN 8080 false
 fi
+
+if [ -z "$DOMAIN" ]; then
+    # No TLS proxy in front: the admin page is reached directly on port 8080.
+    sed -i 's|"127.0.0.1:8080:80/tcp"|"8080:80/tcp"|' /opt/pihole/docker-compose.yml
+fi
+
+echo -e ${BLU} "Restricting the DNS port to the allowed addresses..." ${DEF}
+{
+    echo "# Addresses that may use this Pi-hole for DNS: one IPv4 address or range per line."
+    echo "# After a change run: systemctl restart oca-pihole-dns-allow"
+    for entry in $DNS_CLIENTS; do echo "$entry"; done
+} > /opt/pihole/allowed-clients.txt
+
+cat > /opt/pihole/dns-allow.sh << 'EOFALLOW'
+#!/bin/bash
+# Let only the addresses in allowed-clients.txt reach the Pi-hole DNS port (53).
+# Docker forwards published ports past ufw; its DOCKER-USER chain is where such rules belong.
+LIST=/opt/pihole/allowed-clients.txt
+iptables -N OCA-PIHOLE 2> /dev/null || iptables -F OCA-PIHOLE
+iptables -N DOCKER-USER 2> /dev/null
+for proto in tcp udp; do
+    iptables -C DOCKER-USER -p "$proto" -m conntrack --ctorigdstport 53 --ctdir ORIGINAL -j OCA-PIHOLE 2> /dev/null \
+        || iptables -I DOCKER-USER -p "$proto" -m conntrack --ctorigdstport 53 --ctdir ORIGINAL -j OCA-PIHOLE
+done
+# Pi-hole's own lookups to its upstream servers come from the Docker networks.
+iptables -A OCA-PIHOLE -i docker0 -j RETURN
+iptables -A OCA-PIHOLE -i br-+ -j RETURN
+grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$' "$LIST" 2> /dev/null | while read -r src; do
+    iptables -A OCA-PIHOLE -s "$src" -j RETURN
+done
+iptables -A OCA-PIHOLE -j DROP
+EOFALLOW
+chmod 755 /opt/pihole/dns-allow.sh
+
+cat > /etc/systemd/system/oca-pihole-dns-allow.service << 'EOFUNIT'
+[Unit]
+Description=Allow-list for the Pi-hole DNS port
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/pihole/dns-allow.sh
+
+[Install]
+WantedBy=multi-user.target
+EOFUNIT
+systemctl daemon-reload
+systemctl enable oca-pihole-dns-allow.service > /dev/null 2>&1
+systemctl restart oca-pihole-dns-allow.service || oca_fail "The DNS allow-list could not be applied"
 
 echo -e ${BLU} "Starting Pi-hole..." ${DEF}
 docker compose pull
@@ -248,6 +317,8 @@ echo -e "${YEL}  PASSWORD:      ${GRN}${WEBPASSWORD}${DEF}"
 echo -e "${YEL}  DNS SERVER:    ${GRN}${MYIP}${DEF}"
 echo
 echo -e "${BLU}  Configure your devices/router to use ${MYIP} as DNS server.${DEF}"
+echo -e "${BLU}  Only the addresses in ${GRN}/opt/pihole/allowed-clients.txt${BLU} get DNS answers.${DEF}"
+echo -e "${BLU}  After editing it run: ${GRN}systemctl restart oca-pihole-dns-allow${DEF}"
 echo
 echo -e "${GRN}========================================================================${DEF}"
 echo
@@ -259,6 +330,13 @@ Pi-hole - Network-wide Ad Blocking
 Admin Panel: ${ACCESS_URL}
 Password: ${WEBPASSWORD}
 DNS Server: ${MYIP}
+
+Who may use the DNS server:
+  Only the public IP addresses listed in /opt/pihole/allowed-clients.txt get answers
+  (one IPv4 address or range per line). A DNS server open to everyone is abused for
+  attacks on others. After editing the file run:
+    systemctl restart oca-pihole-dns-allow
+  Find your current public address at home with: curl -4 ifconfig.me
 
 Setup Instructions:
   1. Login to admin panel with password above
