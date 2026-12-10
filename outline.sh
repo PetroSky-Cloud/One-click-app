@@ -330,19 +330,34 @@ SMTP_PASSWORD=${SMTP_PASSWORD}
 SMTP_FROM_EMAIL=${SMTP_FROM_EMAIL}
 EOFENV
 
-echo -e ${BLU} "Setting up Caddy reverse proxy with TLS..." ${DEF}
-oca_caddy $DOMAIN 3000 false
-
 echo -e ${BLU} "Starting Outline..." ${DEF}
 docker compose pull
 docker compose up -d || oca_fail "outline did not start (docker compose up failed)"
 
 echo -e ${BLU} "Waiting for Outline to initialize..." ${DEF}
-sleep 45
+for i in $(seq 1 60); do
+    curl -fs -m 5 -o /dev/null http://127.0.0.1:3000/_health && break
+    sleep 5
+done
+curl -fs -m 5 -o /dev/null http://127.0.0.1:3000/_health \
+    || oca_fail "Outline did not start. Details: cd /opt/outline && docker compose logs outline"
 
 echo -e ${BLU} "Creating admin user (${ADMIN_EMAIL})..." ${DEF}
-docker compose exec -T outline node build/server/scripts/seed.js ${ADMIN_EMAIL} 2>/dev/null || true
-sleep 5
+outline_sql() { docker compose exec -T postgres psql -U outline -d outline -tA -v email="$ADMIN_EMAIL"; }
+# Outline has no seed script any more. The first workspace and its admin come from installation.create,
+# which works only while no workspace exists: until then anyone who opens the site can create one.
+if [ "$(echo 'select count(*) from teams;' | outline_sql)" = "0" ]; then
+    printf '{"teamName":"%s","userName":"%s","userEmail":"%s"}' "$DOMAIN" "${ADMIN_EMAIL%%@*}" "$ADMIN_EMAIL" \
+        | curl -fsS -m 30 -o /dev/null -H 'Content-Type: application/json' --data-binary @- \
+            http://127.0.0.1:3000/api/installation.create \
+        || oca_fail "The Outline workspace could not be created. Details: cd /opt/outline && docker compose logs outline"
+fi
+[ "$(echo "select count(*) from users where email = :'email' and role = 'admin';" | outline_sql)" = "1" ] \
+    || oca_fail "Outline has no admin account ${ADMIN_EMAIL} (was the workspace created by someone else?). Details: cd /opt/outline && docker compose logs outline"
+
+# Published only now, so nobody can reach the "Create workspace" page before the admin exists.
+echo -e ${BLU} "Setting up Caddy reverse proxy with TLS..." ${DEF}
+oca_caddy $DOMAIN 3000 false
 
 ACCESS_URL="https://${DOMAIN}"
 
