@@ -230,7 +230,8 @@ echo -e ${BLU} "Creating Docker Compose file..." ${DEF}
 cat > /opt/hoarder/docker-compose.yml << EOFCOMPOSE
 services:
   web:
-    image: ghcr.io/hoarder-app/hoarder:latest
+    # Fixed release: "latest" of this image is Karakeep's nightly build. 0.36.0 = upstream's "release" tag.
+    image: ghcr.io/hoarder-app/hoarder:0.36.0
     container_name: hoarder
     restart: unless-stopped
     ports:
@@ -246,16 +247,18 @@ services:
       MEILI_MASTER_KEY: '${MEILI_MASTER_KEY}'
 
   chrome:
-    image: gcr.io/zenika-hub/alpine-chrome:latest
+    # Upstream's own browser image (the Alpine Chrome image can no longer be pulled). Its entrypoint sets
+    # the debugging port and --no-sandbox itself, so those flags must not be repeated here.
+    image: ghcr.io/karakeep-app/karakeep-chrome:158.0.8127.88-r2
     container_name: hoarder-chrome
     restart: unless-stopped
+    init: true
     command:
-      - --no-sandbox
       - --disable-gpu
       - --disable-dev-shm-usage
-      - --remote-debugging-address=0.0.0.0
-      - --remote-debugging-port=9222
       - --hide-scrollbars
+      - --disable-blink-features=AutomationControlled
+      - --window-size=1440,900
 
   meilisearch:
     image: getmeili/meilisearch:v1.6
