@@ -191,50 +191,59 @@ done
 echo -e ${BLU} "Installing Docker..." ${DEF}
 oca_install_docker
 
-echo -e ${BLU} "Cloning Dify docker setup..." ${DEF}
-git clone --depth 1 https://github.com/langgenius/dify.git /opt/dify-repo
-cp -r /opt/dify-repo/docker /opt/dify
+echo -e ${BLU} "Downloading Dify..." ${DEF}
+# Fixed upstream release: this installer writes settings into upstream's .env, whose layout changes between releases.
+# To move to a newer release: change the version, run the smoke test (tests/smoke), then commit.
+DIFY_VERSION=1.20.0
+oca_git_at https://github.com/langgenius/dify.git "$DIFY_VERSION" /opt/dify-repo \
+    || oca_fail "Dify could not be downloaded from GitHub"
+mkdir -p /opt/dify
+cp -r /opt/dify-repo/docker/. /opt/dify/
 rm -rf /opt/dify-repo
 cd /opt/dify
-cp .env.example .env
+[ -f .env ] || cp .env.example .env
+
+# Values in .env only win over upstream's defaults with Docker Compose 2.35 or newer.
+COMPOSE_VERSION=$(docker compose version --short 2>/dev/null | sed 's/^v//')
+if [ "$(printf '%s\n' 2.35.0 "$COMPOSE_VERSION" | sort -V | head -n 1)" != "2.35.0" ]; then
+    oca_fail "Dify needs Docker Compose 2.35 or newer (found: ${COMPOSE_VERSION:-none})"
+fi
 
 # Generate credentials
 SECRET_KEY=$(oca_secret SECRET_KEY bash -c 'echo "$(uuidgen)$(uuidgen)" | tr -d -')
 INIT_PASSWORD=$(oca_secret INIT_PASSWORD bash -c "uuidgen | tr -d '-' | head -c 16")
+SANDBOX_TOKEN=$(oca_secret SANDBOX_TOKEN openssl rand -hex 32)
+[ -n "$SECRET_KEY" ] && [ -n "$INIT_PASSWORD" ] && [ -n "$SANDBOX_TOKEN" ] || oca_fail "Could not generate the Dify secrets"
 
 echo -e ${BLU} "Configuring Dify..." ${DEF}
 
-# Set secret key
-sed -i "s/^SECRET_KEY=.*/SECRET_KEY=${SECRET_KEY}/" .env
-
-# Set init password for admin setup
-sed -i "s/^INIT_PASSWORD=.*/INIT_PASSWORD=${INIT_PASSWORD}/" .env
+# oca_set_env replaces a setting or adds it: upstream's .env lists only a few of them.
+oca_set_env .env SECRET_KEY "${SECRET_KEY}"
+oca_set_env .env INIT_PASSWORD "${INIT_PASSWORD}"
+oca_set_env .env DIFY_AGENT_LOCAL_SANDBOX_AUTH_TOKEN "${SANDBOX_TOKEN}"
 
 if [ -n "$DOMAIN" ]; then
-    # Domain provided: configure URLs with HTTPS
-    sed -i "s|^CONSOLE_API_URL=.*|CONSOLE_API_URL=https://${DOMAIN}|" .env
-    sed -i "s|^CONSOLE_WEB_URL=.*|CONSOLE_WEB_URL=https://${DOMAIN}|" .env
-    sed -i "s|^SERVICE_API_URL=.*|SERVICE_API_URL=https://${DOMAIN}|" .env
-    sed -i "s|^APP_API_URL=.*|APP_API_URL=https://${DOMAIN}|" .env
-    sed -i "s|^APP_WEB_URL=.*|APP_WEB_URL=https://${DOMAIN}|" .env
-
+    DIFY_URL="https://${DOMAIN}"
     # Bind Dify nginx to localhost only so Caddy owns 80/443 for TLS
-    sed -i "s|^EXPOSE_NGINX_PORT=.*|EXPOSE_NGINX_PORT=127.0.0.1:8080|" .env
-    sed -i "s|^EXPOSE_NGINX_SSL_PORT=.*|EXPOSE_NGINX_SSL_PORT=127.0.0.1:8443|" .env
+    oca_set_env .env EXPOSE_NGINX_PORT 127.0.0.1:8080
+    oca_set_env .env EXPOSE_NGINX_SSL_PORT 127.0.0.1:8443
 
     echo -e ${BLU} "Setting up Caddy reverse proxy with TLS..." ${DEF}
     curl -s https://raw.githubusercontent.com/PetroSky-Cloud/One-click-app/main/caddy.sh | bash -s -- $DOMAIN 8080 false
 else
-    # No domain: configure URLs with IP
     if [ -z "$MYIP" ]; then
         MYIP=$(oca_public_ip)
     fi
-    sed -i "s|^CONSOLE_API_URL=.*|CONSOLE_API_URL=http://${MYIP}|" .env
-    sed -i "s|^CONSOLE_WEB_URL=.*|CONSOLE_WEB_URL=http://${MYIP}|" .env
-    sed -i "s|^SERVICE_API_URL=.*|SERVICE_API_URL=http://${MYIP}|" .env
-    sed -i "s|^APP_API_URL=.*|APP_API_URL=http://${MYIP}|" .env
-    sed -i "s|^APP_WEB_URL=.*|APP_WEB_URL=http://${MYIP}|" .env
+    DIFY_URL="http://${MYIP}"
 fi
+for key in CONSOLE_API_URL CONSOLE_WEB_URL SERVICE_API_URL APP_API_URL APP_WEB_URL; do
+    oca_set_env .env "$key" "${DIFY_URL}"
+done
+
+# Stop here if the running configuration would not contain the generated values
+# (that is what happens when upstream changes how settings are loaded).
+docker compose config 2> /dev/null | grep -q -F "${INIT_PASSWORD}" \
+    || oca_fail "Dify does not pick up the generated settings (upstream changed its configuration layout)"
 
 echo -e ${BLU} "Starting Dify (this may take a few minutes)..." ${DEF}
 docker compose up -d || oca_fail "dify did not start (docker compose up failed)"
