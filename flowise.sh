@@ -243,7 +243,10 @@ echo -e ${BLU} "Creating Docker Compose file..." ${DEF}
 cat > /opt/flowise/docker-compose.yml << EOFCOMPOSE
 services:
   flowise:
-    image: flowiseai/flowise:latest
+    # Flowise is archived upstream (end of life 2026-08-31): no newer image will come. The 3.1.4 image
+    # crash-loops (it bundles connect-sqlite3 0.9.17, upstream issue 6688); 3.1.3 starts. 3.1.3 runs as
+    # root, so its data is in /root/.flowise (the 3.1.4 image would use /home/node/.flowise instead).
+    image: flowiseai/flowise:3.1.3
     container_name: flowise
     restart: unless-stopped
     ports:
