@@ -175,11 +175,15 @@ systemctl enable fail2ban > /dev/null 2>&1
 systemctl restart fail2ban > /dev/null 2>&1
 echo -e ${GRN} "Fail2ban configured (SSH protection)" ${DEF}
 
-echo -e ${BLU} "Installing Node.js 22..." ${DEF}
-curl -fsSL https://deb.nodesource.com/setup_22.x | bash - > /dev/null 2>&1
+# OpenClaw's npm package requires Node.js 24.16 or newer (see "engines" in its package.json).
+echo -e ${BLU} "Installing Node.js 24..." ${DEF}
+curl -fsSL https://deb.nodesource.com/setup_24.x | bash - > /dev/null 2>&1
 oca_apt_get install -y nodejs > /dev/null 2>&1
 
-NODE_VERSION=$(node --version)
+NODE_VERSION=$(node --version 2>/dev/null)
+if [ "$(printf '%s\n' v24.16.0 "$NODE_VERSION" | sort -V | head -n 1)" != "v24.16.0" ]; then
+    oca_fail "Node.js 24.16 or newer is required, found: ${NODE_VERSION:-none}"
+fi
 echo -e ${GRN} "Node.js ${NODE_VERSION} installed" ${DEF}
 
 echo -e ${BLU} "Adding swap space (2GB)..." ${DEF}
@@ -192,9 +196,13 @@ if [ ! -f /swapfile ]; then
 fi
 
 echo -e ${BLU} "Installing OpenClaw..." ${DEF}
-npm install -g openclaw@latest 2>&1 | grep -E "added|packages"
+if ! npm install -g openclaw@latest > /root/openclaw-install.log 2>&1; then
+    tail -n 15 /root/openclaw-install.log
+    oca_fail "OpenClaw could not be installed. Full log: /root/openclaw-install.log"
+fi
 
 OPENCLAW_VERSION=$(openclaw --version 2>/dev/null)
+[ -n "$OPENCLAW_VERSION" ] || oca_fail "OpenClaw was installed but does not run. Full log: /root/openclaw-install.log"
 echo -e ${GRN} "OpenClaw ${OPENCLAW_VERSION} installed" ${DEF}
 
 echo -e ${BLU} "Creating openclaw user..." ${DEF}
@@ -215,6 +223,7 @@ sudo -u openclaw mkdir -p /home/openclaw/.openclaw
 cat > /home/openclaw/.openclaw/openclaw.json << EOFCONFIG
 {
   "gateway": {
+    "mode": "local",
     "bind": "loopback",
     "port": 18789,
     "auth": {
@@ -249,6 +258,15 @@ chown -R openclaw:openclaw /home/openclaw/.openclaw
 chmod 700 /home/openclaw/.openclaw
 chmod 600 /home/openclaw/.openclaw/openclaw.json
 echo -e ${GRN} "Secure configuration created" ${DEF}
+
+# The configuration above runs every agent tool in a sandbox container. That needs Docker,
+# the service user's access to it, and OpenClaw's sandbox image (it is not downloaded on demand).
+echo -e ${BLU} "Installing Docker for the tool sandbox..." ${DEF}
+oca_install_docker
+usermod -aG docker openclaw
+echo -e ${BLU} "Building the sandbox image (this takes a few minutes)..." ${DEF}
+bash "$(npm root -g)/openclaw/scripts/sandbox-image-build.sh" > /root/openclaw-sandbox-build.log 2>&1 \
+    || oca_fail "The OpenClaw sandbox image could not be built. Full log: /root/openclaw-sandbox-build.log"
 
 OPENCLAW_BIN=$(which openclaw 2>/dev/null || echo "/usr/bin/openclaw")
 
@@ -369,7 +387,8 @@ SECURITY
 ========
 - Gateway binds to localhost only (127.0.0.1:18789)
 - Gateway auth: token mode (see /root/credentials.txt)
-- Sandbox: enabled for all agents (isolated execution)
+- Sandbox: enabled for all agents (tools run in Docker containers without network)
+- The openclaw service user is in the docker group so the gateway can start these containers
 - mDNS discovery: disabled
 - Set dmPolicy to 'pairing' per channel during onboarding
 - Access via SSH tunnel or Tailscale only
@@ -389,8 +408,8 @@ openclaw gateway              # Start gateway (foreground)
 openclaw doctor               # Check configuration health
 openclaw security audit       # Run security audit
 openclaw security audit --deep # Deep security audit
-openclaw channel list         # List connected channels
-openclaw skill list           # List available skills
+openclaw channels list        # List connected channels
+openclaw skills list          # List available skills
 openclaw pairing list <chan>  # List pending pairing requests
 systemctl status openclaw-gateway   # Check service status
 systemctl restart openclaw-gateway  # Restart service
