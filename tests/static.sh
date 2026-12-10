@@ -36,5 +36,11 @@ for f in *.sh; do
     grep -n 'profile\.d/install\.sh' "$f" | grep -v 'OCA_TRIGGER=' | grep -q . && note "$f: touches the first-login trigger directly"
 done
 
+# Init templates: no WHMCS value inside a double-quoted shell string; generated files match the generator.
+grep -l '="{\$' init/*.sh 2>/dev/null | while read -r f; do echo "FAIL: $f: WHMCS value inside a double-quoted string"; done | grep . && fail=1
+cp -r init "$tmp/init-before" && bash tools/gen-init.sh && diff -rq init "$tmp/init-before" > "$tmp/gen" 2>&1 \
+    || { cat "$tmp/gen"; cp "$tmp"/init-before/*.sh init/; note "init/*.sh differ from the generator output (run tools/gen-init.sh and commit)"; }
+[ -e init/stirling-pdf-test.sh ] && note "init/stirling-pdf-test.sh is back (old-style test template)"
+
 [ "$fail" -eq 0 ] && echo "static: PASS" || echo "static: FAIL"
 exit "$fail"

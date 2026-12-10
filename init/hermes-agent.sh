@@ -25,15 +25,13 @@ apt-get install -y wget bash curl net-tools
 # 0-byte file that then "runs" as a no-op — the most confusing failure mode).
 WRAPPER_URL=https://raw.githubusercontent.com/PetroSky-Cloud/One-click-app/main/hermes-agent.sh
 for attempt in 1 2 3; do
-    wget -O /root/hermes-agent.sh "$WRAPPER_URL" && [ -s /root/hermes-agent.sh ] && break
+    wget --tries=1 --timeout=20 -O /root/hermes-agent.sh "$WRAPPER_URL" && [ -s /root/hermes-agent.sh ] && break
     echo "[init] wget attempt $attempt failed; retrying in 5s"
     sleep 5
 done
-if [ ! -s /root/hermes-agent.sh ]; then
-    echo "[init] FATAL: could not download $WRAPPER_URL" >&2
-    exit 1
-fi
-chmod +x /root/hermes-agent.sh
+# No exit when the download failed: the root password below must still be set,
+# and the first-login stub downloads the installer again.
+[ -s /root/hermes-agent.sh ] || echo "[init] WARNING: could not download $WRAPPER_URL; the first root login will retry"
 
 cat > /etc/profile.d/install.sh <<'STUB'
 # Hermes Agent first-boot stub. Runs the installer in a subshell so its
@@ -51,25 +49,46 @@ case $- in
 esac
 [ -t 0 ] || return 0 2>/dev/null || exit 0
 
-if [ -x /root/hermes-agent.sh ]; then
+[ -s /root/hermes-agent.sh ] || wget -q --tries=2 --timeout=15 -O /root/hermes-agent.sh https://raw.githubusercontent.com/PetroSky-Cloud/One-click-app/main/hermes-agent.sh
+if [ -s /root/hermes-agent.sh ]; then
     if bash /root/hermes-agent.sh; then
         rm -f /etc/profile.d/install.sh
     else
         echo "Hermes Agent installer failed. See /var/log/hermes-install.log, then open a new root shell to retry." >&2
     fi
+else
+    echo "The Hermes Agent installer could not be downloaded. Log in again to retry, or contact support."
 fi
 STUB
 chmod +x /etc/profile.d/install.sh
 
-SERVICE_PASSWORD="{$service.password}"
-SERVICE_DOMAIN="{$service.domain}"
-CONFIG_PASSWORD="{$config.password}"
-CONFIG_USER="{$config.ciuser}"
-
-LLM_PROVIDER="{$params.customfields.llm_provider}"
-LLM_API_KEY="{$params.customfields.llm_api_key}"
-TELEGRAM_BOT_TOKEN="{$params.customfields.telegram_bot_token}"
-SSH_KEYS="{$params.customfields.sshkeys}"
+# Values from WHMCS. Each is read through a quoted here-document, so the shell
+# interprets no character of it (a password may hold dollar signs, quotes, backticks, spaces).
+IFS= read -r SERVICE_PASSWORD <<'OCA_VALUE_END'
+{$service.password}
+OCA_VALUE_END
+IFS= read -r SERVICE_DOMAIN <<'OCA_VALUE_END'
+{$service.domain}
+OCA_VALUE_END
+IFS= read -r CONFIG_PASSWORD <<'OCA_VALUE_END'
+{$config.password}
+OCA_VALUE_END
+IFS= read -r CONFIG_USER <<'OCA_VALUE_END'
+{$config.ciuser}
+OCA_VALUE_END
+IFS= read -r LLM_PROVIDER <<'OCA_VALUE_END'
+{$params.customfields.llm_provider}
+OCA_VALUE_END
+IFS= read -r LLM_API_KEY <<'OCA_VALUE_END'
+{$params.customfields.llm_api_key}
+OCA_VALUE_END
+IFS= read -r TELEGRAM_BOT_TOKEN <<'OCA_VALUE_END'
+{$params.customfields.telegram_bot_token}
+OCA_VALUE_END
+SSH_KEYS=$(cat <<'OCA_VALUE_END'
+{$params.customfields.sshkeys}
+OCA_VALUE_END
+)
 
 {literal}
 set -euo pipefail
@@ -91,7 +110,7 @@ elif [ -n "$SERVICE_PASSWORD" ] && [ "$SERVICE_PASSWORD" != "{service.password}"
     PASSWORD_TO_USE="$SERVICE_PASSWORD"
 fi
 if [ -n "$PASSWORD_TO_USE" ]; then
-    echo "root:$PASSWORD_TO_USE" | chpasswd > /dev/null 2>&1
+    printf '%s\n' "root:$PASSWORD_TO_USE" | chpasswd > /dev/null 2>&1
     echo "[$(date)] Root password set"
 fi
 
@@ -99,7 +118,7 @@ fi
 if [ -n "$CONFIG_USER" ] && [ "$CONFIG_USER" != "{config.ciuser}" ] && [ "$CONFIG_USER" != "root" ]; then
     if [ -n "$PASSWORD_TO_USE" ]; then
         useradd -m -s /bin/bash "$CONFIG_USER" 2>/dev/null || true
-        echo "$CONFIG_USER:$PASSWORD_TO_USE" | chpasswd > /dev/null 2>&1
+        printf '%s\n' "$CONFIG_USER:$PASSWORD_TO_USE" | chpasswd > /dev/null 2>&1
         usermod -aG sudo "$CONFIG_USER"
         echo "[$(date)] Created sudo user: $CONFIG_USER"
     fi
