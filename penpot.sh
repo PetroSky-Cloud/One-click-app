@@ -246,7 +246,11 @@ oca_install_docker
 
 mkdir -p /opt/penpot
 cd /opt/penpot
-curl -o docker-compose.yaml https://raw.githubusercontent.com/penpot/penpot/main/docker/images/docker-compose.yaml
+# Fixed upstream release: this installer edits upstream's compose file, which changes on main.
+# To move to a newer release: change the tag, run the smoke test (tests/smoke), then commit.
+PENPOT_COMPOSE_TAG=2.20.0
+curl -fsSL -o docker-compose.yaml "https://raw.githubusercontent.com/penpot/penpot/${PENPOT_COMPOSE_TAG}/docker/images/docker-compose.yaml" \
+    || oca_fail "Penpot's docker-compose.yaml could not be downloaded from GitHub"
 
 echo -e ${BLU} "Configuring Penpot..." ${DEF}
 # Upstream compose ships 'PENPOT_SECRET_KEY: change-this-insecure-key' - replace with a random key
@@ -260,6 +264,11 @@ if [ -n "$DOMAIN" ]; then
     # Upstream compose publishes '- 9001:8080' - bind to localhost since Caddy proxies from 127.0.0.1
     sed -i "s/9001:8080/127.0.0.1:9001:8080/" docker-compose.yaml
 fi
+
+# Upstream publishes its Mailpit inbox (every mail Penpot sends, password resets too) on all interfaces
+# without a login: keep it on this server in both modes.
+sed -i 's/"8025:8025"/"127.0.0.1:8025:8025"/' docker-compose.yaml
+grep -q '"127.0.0.1:8025:8025"' docker-compose.yaml || oca_fail "Penpot's mail inbox (port 8025) could not be limited to this server"
 
 echo -e ${BLU} "Starting Penpot..." ${DEF}
 docker compose -p penpot -f docker-compose.yaml up -d || oca_fail "penpot did not start (docker compose up failed)"
@@ -297,6 +306,12 @@ Login:
 IMPORTANT: Registration is open by default - anyone who can reach the URL
 can create an account. To restrict sign-ups, add "disable-registration" to
 PENPOT_FLAGS in /opt/penpot/docker-compose.yaml and restart.
+
+E-mail: Penpot sends its mail (password resets, invitations) to a local test
+inbox (Mailpit) that only this server can reach. To read it, open a tunnel
+from your computer:  ssh -L 8025:127.0.0.1:8025 root@${MYIP}
+then browse http://localhost:8025. For real delivery, set the PENPOT_SMTP_*
+values in /opt/penpot/docker-compose.yaml and restart.
 
 Manage Penpot:
   cd /opt/penpot
