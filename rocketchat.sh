@@ -185,8 +185,9 @@ done
 echo
 printf "${YEL}Please enter your e-mail address: ${DEF}"
 read EMAIL
-printf "${YEL}Please enter password for Grafana: ${DEF}"
-read GRAFANA_PASS
+printf "${YEL}Please enter a password for Grafana (leave empty to generate one): ${DEF}"
+read -s GRAFANA_PASS
+echo
 
 echo -e ${DEF}
 
@@ -198,9 +199,23 @@ fi
 echo -e ${BLU} "Installing Docker..." ${DEF}
 oca_install_docker
 
-cd /opt
-git clone --depth 1 https://github.com/RocketChat/rocketchat-compose.git
-cd rocketchat-compose
+# Fixed upstream version: the compose files and their required services change between versions.
+# To move to a newer version: change the commit, run the smoke test (tests/smoke), then commit.
+ROCKETCHAT_COMPOSE_COMMIT=967a4d3a8a7dd8be1836067f447a60cb10f86b00
+oca_git_at https://github.com/RocketChat/rocketchat-compose.git "$ROCKETCHAT_COMPOSE_COMMIT" /opt/rocketchat-compose \
+    || oca_fail "The Rocket.Chat compose files could not be downloaded from GitHub"
+cd /opt/rocketchat-compose
+
+# An empty answer gets a generated password.
+if [ -z "$GRAFANA_PASS" ]; then
+    GRAFANA_PASS=$(oca_secret GRAFANA_PASS openssl rand -hex 12)
+fi
+# Behind a domain everything else is served through TLS, so Grafana's plain HTTP port stays local.
+if [ -n "$DOMAIN" ]; then
+    GRAFANA_BIND=127.0.0.1
+else
+    GRAFANA_BIND=0.0.0.0
+fi
 
 if [ -z "$MYIP" ]; then
     MYIP=$(oca_public_ip)
@@ -215,7 +230,22 @@ else
     ROOT_URL="http://${MYIP}:8000"
 fi
 
+# Upstream's documented set of compose files (see its README). It is stored in .env, so every
+# plain "docker compose ..." command run in /opt/rocketchat-compose uses the same set.
+RC_COMPOSE_FILES="compose.database.yml:compose.monitoring.yml:compose.traefik.yml:compose.yml:compose.nats.yml:docker.yml"
+if [ -n "$DOMAIN" ]; then
+    # Caddy serves Rocket.Chat through TLS: Traefik's plain HTTP port stays local, its other ports are not published.
+    cat > oca.override.yml << 'EOFOVERRIDE'
+services:
+  traefik:
+    ports: !override
+      - "127.0.0.1:8000:8000"
+EOFOVERRIDE
+    RC_COMPOSE_FILES="${RC_COMPOSE_FILES}:oca.override.yml"
+fi
+
 cat > .env <<- EOF
+COMPOSE_FILE=${RC_COMPOSE_FILES}
 # Change these
 REG_TOKEN=
 DOMAIN=${TRAEFIK_DOMAIN}
@@ -239,6 +269,7 @@ GRAFANA_PATH=/grafana
 
 GRAFANA_ADMIN_PASSWORD=${GRAFANA_PASS}
 GRAFANA_HOST_PORT=5050
+GRAFANA_BIND_IP=${GRAFANA_BIND}
 
 # Traefik ports
 TRAEFIK_HTTP_PORT=8000
@@ -253,7 +284,7 @@ MONGODB_BIND_IP=127.0.0.1
 MONGODB_PORT_NUMBER=27017
 EOF
 
-docker compose -f compose.database.yml -f compose.monitoring.yml -f compose.traefik.yml -f compose.yml up -d || oca_fail "rocketchat did not start (docker compose up failed)"
+docker compose up -d || oca_fail "rocketchat did not start (docker compose up failed)"
 
 echo
 echo -e ${BLU} "Waiting for containers to start..." ${DEF}
@@ -275,7 +306,13 @@ echo
 echo -e "${YEL}  ACCESS URL:  ${GRN}${ACCESS_URL}${DEF}"
 echo
 echo -e "${BLU}  Complete the setup wizard on first visit.${DEF}"
-echo -e "${BLU}  Grafana: ${GRN}http://${MYIP}:5050${DEF}"
+if [ -n "$DOMAIN" ]; then
+    GRAFANA_URL="http://127.0.0.1:5050/grafana/ (through an SSH tunnel: ssh -L 5050:127.0.0.1:5050 root@${MYIP})"
+else
+    GRAFANA_URL="http://${MYIP}:5050/grafana/"
+fi
+echo -e "${BLU}  Grafana: ${GRN}${GRAFANA_URL}${DEF}"
+echo -e "${BLU}  Grafana login: ${GRN}admin / ${GRAFANA_PASS}${DEF}"
 echo
 echo -e "${GRN}========================================================================${DEF}"
 echo
@@ -286,7 +323,7 @@ Rocket.Chat - Team Communication
 
 Access: ${ACCESS_URL}
 
-Grafana: http://${MYIP}:5050
+Grafana: ${GRAFANA_URL}
   Username: admin
   Password: ${GRAFANA_PASS}
 
@@ -297,9 +334,9 @@ First-time setup:
 
 Manage Rocket.Chat:
   cd /opt/rocketchat-compose
-  docker compose -f compose.database.yml -f compose.monitoring.yml -f compose.traefik.yml -f compose.yml ps
-  docker compose -f compose.database.yml -f compose.monitoring.yml -f compose.traefik.yml -f compose.yml logs -f
-  docker compose -f compose.database.yml -f compose.monitoring.yml -f compose.traefik.yml -f compose.yml restart
+  docker compose ps
+  docker compose logs -f
+  docker compose restart
 
 Configuration: /opt/rocketchat-compose/.env
 
