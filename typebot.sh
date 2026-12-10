@@ -186,9 +186,26 @@ oca_install_docker
 mkdir -p /opt/typebot
 cd /opt/typebot
 
+# Typebot has two web apps: the builder and the viewer that serves published bots.
+# Behind a domain the viewer needs its own hostname, otherwise bots load over plain HTTP.
+VIEWER_DOMAIN=""
 if [ -n "$DOMAIN" ]; then
+    while true; do
+        printf "${YEL}Please enter a second Domain Name for the viewer (published bots), e.g. bot.${DOMAIN}: ${DEF}"
+        read VIEWER_DOMAIN
+        if [ -n "$VIEWER_DOMAIN" ] && [ "$VIEWER_DOMAIN" != "$DOMAIN" ] && validate_domain "$VIEWER_DOMAIN"; then
+            break
+        fi
+        echo -e "${RED}ERROR: '${VIEWER_DOMAIN}' must be a different name than ${DOMAIN} and resolve to this server.${DEF}"
+    done
+
     echo -e ${BLU} "Setting up Caddy reverse proxy with TLS..." ${DEF}
     curl -s https://raw.githubusercontent.com/PetroSky-Cloud/One-click-app/main/caddy.sh | bash -s -- $DOMAIN 8080 false
+    # caddy.sh writes one site; add the viewer as a second one.
+    if ! grep -q "^${VIEWER_DOMAIN} {" /opt/caddy/caddyfile 2>/dev/null; then
+        printf '%s {\nreverse_proxy 127.0.0.1:8081\n}\n' "$VIEWER_DOMAIN" >> /opt/caddy/caddyfile
+        systemctl restart caddy.service > /dev/null 2>&1
+    fi
 fi
 
 PG_PASSWORD=$(oca_secret PG_PASSWORD uuidgen)
@@ -236,7 +253,7 @@ fi
 
 if [ -n "$DOMAIN" ]; then
     BUILDER_URL="https://${DOMAIN}"
-    VIEWER_URL="http://${MYIP}:8081"
+    VIEWER_URL="https://${VIEWER_DOMAIN}"
 else
     BUILDER_URL="http://${MYIP}:8080"
     VIEWER_URL="http://${MYIP}:8081"
@@ -304,7 +321,7 @@ ${SMTP_ENV_LINES}
       - REDIS_URL=redis://typebot-redis:6379
       - NODE_OPTIONS=--no-node-snapshot
     ports:
-      - '8081:3000'
+      - '127.0.0.1:8081:3000'
     depends_on:
       typebot-db:
         condition: service_healthy
@@ -313,8 +330,8 @@ ${SMTP_ENV_LINES}
 EOF
 
 if [ -z "$DOMAIN" ]; then
-    echo -e ${GRN} "Installing without TLS - exposing builder port 8080 directly" ${DEF}
-    sed -i "s/127.0.0.1:8080:3000/8080:3000/" /opt/typebot/docker-compose.yml
+    echo -e ${GRN} "Installing without TLS - exposing builder port 8080 and viewer port 8081 directly" ${DEF}
+    sed -i -e "s/127.0.0.1:8080:3000/8080:3000/" -e "s/127.0.0.1:8081:3000/8081:3000/" /opt/typebot/docker-compose.yml
 fi
 
 docker compose up -d || oca_fail "typebot did not start (docker compose up failed)"
@@ -328,7 +345,11 @@ if [ -n "$DOMAIN" ]; then
 else
     BUILDER_DISPLAY="http://${MYIP}:8080"
 fi
-VIEWER_DISPLAY="http://${MYIP}:8081"
+if [ -n "$DOMAIN" ]; then
+    VIEWER_DISPLAY="https://${VIEWER_DOMAIN}"
+else
+    VIEWER_DISPLAY="http://${MYIP}:8081"
+fi
 
 echo
 echo -e "${GRN}========================================================================${DEF}"
