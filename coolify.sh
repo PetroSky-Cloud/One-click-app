@@ -182,12 +182,16 @@ while true; do
 done
 
 echo -e ${BLU} "Ensuring SSH root login is configured (required by Coolify)..." ${DEF}
-if grep -q "^PermitRootLogin" /etc/ssh/sshd_config; then
-    sed -i 's/^PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
-else
-    echo "PermitRootLogin yes" >> /etc/ssh/sshd_config
+# Coolify manages this server over SSH as root with a key. Key login is enough, so an existing
+# setting is left alone; only a server with root login switched off gets key-only root login.
+if sshd -T 2>/dev/null | grep -qi '^permitrootlogin no$'; then
+    if grep -q "^PermitRootLogin" /etc/ssh/sshd_config; then
+        sed -i 's/^PermitRootLogin.*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config
+    else
+        echo "PermitRootLogin prohibit-password" >> /etc/ssh/sshd_config
+    fi
+    systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null
 fi
-systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null
 
 echo -e ${BLU} "Running official Coolify installer (this may take several minutes)..." ${DEF}
 
