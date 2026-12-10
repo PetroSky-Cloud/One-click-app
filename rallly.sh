@@ -180,6 +180,14 @@ while true; do
     fi
 done
 
+# Rallly refuses to start without a support address (shown to users on error pages and in e-mails).
+while true; do
+    printf "${YEL}Support e-mail address (shown to your users): ${DEF}"
+    read SUPPORT_EMAIL
+    case "$SUPPORT_EMAIL" in *?@?*) break ;; esac
+    echo -e "${RED}Please enter an e-mail address.${DEF}"
+done
+
 echo -e ${BLU} "Installing Docker..." ${DEF}
 oca_install_docker
 
@@ -204,6 +212,8 @@ cat > .env <<-EOF
 POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
 SECRET_PASSWORD=${SECRET_PASSWORD}
 BASE_URL=${BASE_URL}
+SUPPORT_EMAIL=${SUPPORT_EMAIL}
+NOREPLY_EMAIL=${SUPPORT_EMAIL}
 EOF
 
 cat > docker-compose.yml <<- EOF
@@ -229,8 +239,10 @@ services:
       retries: 10
 
   rallly:
-    image: lukevella/rallly:latest
+    image: lukevella/rallly:4
     restart: always
+    env_file:
+      - .env
     environment:
       - DATABASE_URL=postgres://postgres:${POSTGRES_PASSWORD}@rallly_db/rallly
       - SECRET_PASSWORD=${SECRET_PASSWORD}
