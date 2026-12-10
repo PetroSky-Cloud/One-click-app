@@ -359,7 +359,14 @@ echo -e ${YEL} "Migrating database" ${DEF}
 sudo -u gitea ./gitea migrate > /dev/null 2>&1
 sleep 2
 
-sudo -u gitea ./gitea admin user create --name "${ADMIN_FULLNAME}" --username ${ADMIN_USERNAME} --password ${ADMIN_PASSWORD} --email ${ADMIN_EMAIL} --admin
+# --name is the old spelling of --username; newer Gitea refuses both together. The full name has its own flag where it exists.
+GITEA_FULLNAME_ARGS=()
+if sudo -u gitea ./gitea admin user create --help 2>&1 | grep -q -- '--fullname'; then
+    GITEA_FULLNAME_ARGS=(--fullname "${ADMIN_FULLNAME}")
+fi
+sudo -u gitea ./gitea admin user create --username "${ADMIN_USERNAME}" --password "${ADMIN_PASSWORD}" --email "${ADMIN_EMAIL}" \
+    "${GITEA_FULLNAME_ARGS[@]}" --admin \
+    || oca_fail "The Gitea admin account could not be created"
 
 MYIP=$(oca_public_ip)
 
