@@ -249,6 +249,13 @@ docker run --rm \
     matrixdotorg/synapse:latest generate > /dev/null 2>&1 \
     || oca_fail "The Synapse configuration could not be generated"
 
+# Federation is served by the same listener as the client API; leave it out unless the customer asked for it.
+if [ "$FEDERATION_ENABLED" = "true" ]; then
+    SYNAPSE_RESOURCES="'client', 'federation'"
+else
+    SYNAPSE_RESOURCES="'client'"
+fi
+
 # Patch homeserver.yaml: switch to PostgreSQL, set public_baseurl, registration settings
 python3 - <<PYEOF
 import yaml
@@ -287,10 +294,13 @@ config['listeners'] = [{
     'tls': False,
     'type': 'http',
     'x_forwarded': True,
-    'resources': [{'names': ['client', 'federation'], 'compress': False}]
+    'resources': [{'names': [${SYNAPSE_RESOURCES}], 'compress': False}]
 }]
 
 # Federation
+if '${FEDERATION_ENABLED}' != 'true':
+    # The customer answered No: no federation listener, and no outgoing federation either.
+    config['federation_domain_whitelist'] = []
 config['allow_public_rooms_without_auth'] = False
 config['allow_public_rooms_over_federation'] = False
 
@@ -334,7 +344,11 @@ ELEMENTEOF
 # Directory must mirror URL path: /.well-known/matrix/* -> /opt/matrix/wellknown/.well-known/matrix/*
 mkdir -p /opt/matrix/wellknown/.well-known/matrix
 printf '{"m.homeserver":{"base_url":"https://%s"},"m.identity_server":{"base_url":"https://vector.im"}}' "${DOMAIN}" > /opt/matrix/wellknown/.well-known/matrix/client
-printf '{"m.server":"%s:443"}' "${DOMAIN}" > /opt/matrix/wellknown/.well-known/matrix/server
+# Other Matrix servers find this one through this file: publish it only when federation is wanted.
+rm -f /opt/matrix/wellknown/.well-known/matrix/server
+if [ "$FEDERATION_ENABLED" = "true" ]; then
+    printf '{"m.server":"%s:443"}' "${DOMAIN}" > /opt/matrix/wellknown/.well-known/matrix/server
+fi
 
 # Write Caddyfile — single domain handles Matrix + Element + well-known
 cat > /opt/matrix/caddy/Caddyfile << CADDYEOF
