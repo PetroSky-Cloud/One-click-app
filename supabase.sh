@@ -192,8 +192,11 @@ else
 fi
 
 cd /opt
-rm -rf /opt/supabase
-git clone --depth 1 https://github.com/supabase/supabase
+# Fixed upstream version: this installer edits upstream's .env, whose layout changes between versions.
+# To move to a newer version: change the commit, run the smoke test (tests/smoke), then commit.
+SUPABASE_COMMIT=c7bb48539deccbf5adbbe1cc087e40823d456f5a
+oca_git_at https://github.com/supabase/supabase "$SUPABASE_COMMIT" /opt/supabase \
+    || oca_fail "Supabase could not be downloaded from GitHub"
 mkdir -p supabase-project
 cp -rf supabase/docker/* supabase-project
 cp supabase/docker/.env.example supabase-project/.env
@@ -210,6 +213,15 @@ JWT_SECRET=$(oca_secret JWT_SECRET openssl rand -hex 32)
 SECRET_KEY_BASE=$(oca_secret SECRET_KEY_BASE openssl rand -hex 64)
 # VAULT_ENC_KEY - MUST be exactly 32 characters for AES-256
 VAULT_ENC_KEY=$(oca_secret VAULT_ENC_KEY openssl rand -hex 16)
+# Further secrets that upstream's .env.example ships with published values.
+# REALTIME_DB_ENC_KEY must be exactly 16 characters; the others need 32 or more.
+REALTIME_DB_ENC_KEY=$(oca_secret REALTIME_DB_ENC_KEY openssl rand -hex 8)
+PG_META_CRYPTO_KEY=$(oca_secret PG_META_CRYPTO_KEY openssl rand -hex 24)
+LOGFLARE_PUBLIC_ACCESS_TOKEN=$(oca_secret LOGFLARE_PUBLIC_ACCESS_TOKEN openssl rand -hex 24)
+LOGFLARE_PRIVATE_ACCESS_TOKEN=$(oca_secret LOGFLARE_PRIVATE_ACCESS_TOKEN openssl rand -hex 24)
+S3_PROTOCOL_ACCESS_KEY_ID=$(oca_secret S3_PROTOCOL_ACCESS_KEY_ID openssl rand -hex 16)
+S3_PROTOCOL_ACCESS_KEY_SECRET=$(oca_secret S3_PROTOCOL_ACCESS_KEY_SECRET openssl rand -hex 32)
+MINIO_ROOT_PASSWORD=$(oca_secret MINIO_ROOT_PASSWORD openssl rand -hex 16)
 
 # ANON_KEY / SERVICE_ROLE_KEY must be JWTs signed with the new JWT_SECRET
 # (the .env.example values are demo keys signed with the demo secret)
@@ -234,20 +246,26 @@ else
 fi
 
 # Update .env with secure credentials
-sed -i "s/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=${POSTGRES_PASSWORD}/" .env
-sed -i "s/^DASHBOARD_PASSWORD=.*/DASHBOARD_PASSWORD=${DASHBOARD_PASSWORD}/" .env
-sed -i "s/^JWT_SECRET=.*/JWT_SECRET=${JWT_SECRET}/" .env
-sed -i "s/^SECRET_KEY_BASE=.*/SECRET_KEY_BASE=${SECRET_KEY_BASE}/" .env
-sed -i "s/^VAULT_ENC_KEY=.*/VAULT_ENC_KEY=${VAULT_ENC_KEY}/" .env
-sed -i "s|^ANON_KEY=.*|ANON_KEY=${ANON_KEY}|" .env
-sed -i "s|^SERVICE_ROLE_KEY=.*|SERVICE_ROLE_KEY=${SERVICE_ROLE_KEY}|" .env
-sed -i "s|^SITE_URL=.*|SITE_URL=${ACCESS_URL}|" .env
-sed -i "s|^API_EXTERNAL_URL=.*|API_EXTERNAL_URL=${ACCESS_URL}/auth/v1|" .env
-sed -i "s|^SUPABASE_PUBLIC_URL=.*|SUPABASE_PUBLIC_URL=${ACCESS_URL}|" .env
+for key in POSTGRES_PASSWORD DASHBOARD_PASSWORD JWT_SECRET SECRET_KEY_BASE VAULT_ENC_KEY ANON_KEY SERVICE_ROLE_KEY \
+           REALTIME_DB_ENC_KEY PG_META_CRYPTO_KEY LOGFLARE_PUBLIC_ACCESS_TOKEN LOGFLARE_PRIVATE_ACCESS_TOKEN \
+           S3_PROTOCOL_ACCESS_KEY_ID S3_PROTOCOL_ACCESS_KEY_SECRET MINIO_ROOT_PASSWORD; do
+    [ -n "${!key}" ] || oca_fail "Could not generate $key"
+    oca_set_env .env "$key" "${!key}"
+done
+oca_set_env .env SITE_URL "${ACCESS_URL}"
+oca_set_env .env API_EXTERNAL_URL "${ACCESS_URL}/auth/v1"
+oca_set_env .env SUPABASE_PUBLIC_URL "${ACCESS_URL}"
 
 # Behind Caddy TLS, keep Kong reachable only from localhost
+# Upstream's gateway port is API_GW_HTTP_PORT (older versions: KONG_HTTP_PORT); the first one set wins.
 if [ -n "$DOMAIN" ]; then
-    sed -i "s|^KONG_HTTP_PORT=.*|KONG_HTTP_PORT=127.0.0.1:8000|" .env
+    oca_set_env .env API_GW_HTTP_PORT 127.0.0.1:8000
+    oca_set_env .env KONG_HTTP_PORT 127.0.0.1:8000
+fi
+
+# Never start with a secret that upstream publishes in its example file.
+if grep -q -E "625729a08b95bf1b|850181e4652dd023|supabaserealtime|secret1234|your-super-secret|this_password_is_insecure|your-encryption-key|your-32-character|UpNVntn3cDxHJpq9" .env; then
+    oca_fail "The Supabase configuration still holds upstream example secrets (upstream changed its .env layout)"
 fi
 
 docker compose pull
