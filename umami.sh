@@ -137,7 +137,7 @@ DEF='\e[0m'
 
 echo -e ${GRN} "Installing system utils" ${DEF}
 oca_apt_get update -qq
-oca_apt_get -qqq -y install curl net-tools bind9-host uuid-runtime git sudo ca-certificates > /dev/null 2>&1
+oca_apt_get -qqq -y install curl net-tools bind9-host uuid-runtime openssl ca-certificates > /dev/null 2>&1
 
 MYIP=$(oca_public_ip)
 
@@ -181,58 +181,74 @@ while true; do
     fi
 done
 
-echo -e ${BLU} "Installing PostgreSQL..." ${DEF}
-oca_apt_get install -y postgresql-common > /dev/null 2>&1
+echo -e ${BLU} "Installing Docker..." ${DEF}
+oca_install_docker
 
-install -d /usr/share/postgresql-common/pgdg
-curl -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc --fail https://www.postgresql.org/media/keys/ACCC4CF8.asc
-. /etc/os-release
-sh -c "echo 'deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $VERSION_CODENAME-pgdg main' > /etc/apt/sources.list.d/pgdg.list"
+mkdir -p /opt/umami
+cd /opt/umami
 
-oca_apt_get update -qq
-oca_apt_get -y install postgresql-16 > /dev/null 2>&1
-
+# Umami runs from the project's own container image (major version 3), with its database beside it.
+# Building it from source needed the exact Node.js and pnpm versions upstream pins and broke when they moved.
 PGUSER=umami
 PGPASS=$(oca_secret PGPASS uuidgen)
+APP_SECRET=$(oca_secret APP_SECRET openssl rand -hex 32)
+TWO_FACTOR_KEY=$(oca_secret TWO_FACTOR_KEY openssl rand -hex 32)
+[ -n "$PGPASS" ] && [ -n "$APP_SECRET" ] && [ -n "$TWO_FACTOR_KEY" ] || oca_fail "Could not generate the Umami secrets"
 
-cat > /tmp/user.sql <<-EOF
-CREATE DATABASE umami;
-CREATE USER ${PGUSER} WITH ENCRYPTED PASSWORD '${PGPASS}';
-GRANT ALL PRIVILEGES ON DATABASE umami TO ${PGUSER};
-GRANT CREATE ON SCHEMA public TO ${PGUSER};
-GRANT ALL ON SCHEMA public TO ${PGUSER};
-ALTER ROLE ${PGUSER} WITH SUPERUSER;
+cat > .env << EOF
+POSTGRES_PASSWORD=${PGPASS}
+APP_SECRET=${APP_SECRET}
+TWO_FACTOR_ENCRYPTION_KEY=${TWO_FACTOR_KEY}
 EOF
+chmod 600 .env
 
-sudo -u postgres psql -f /tmp/user.sql
-rm /tmp/user.sql
+cat > docker-compose.yml << 'EOFCOMPOSE'
+services:
+  umami:
+    image: ghcr.io/umami-software/umami:3
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      DATABASE_URL: postgresql://umami:${POSTGRES_PASSWORD}@db:5432/umami
+      APP_SECRET: ${APP_SECRET}
+      TWO_FACTOR_ENCRYPTION_KEY: ${TWO_FACTOR_ENCRYPTION_KEY}
+    depends_on:
+      db:
+        condition: service_healthy
+    init: true
+    restart: always
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: umami
+      POSTGRES_USER: umami
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - umami-db-data:/var/lib/postgresql/data
+    restart: always
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U umami -d umami"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+volumes:
+  umami-db-data:
+EOFCOMPOSE
 
-echo -e ${BLU} "Installing Node.js..." ${DEF}
-cd /opt
-NODE_VERSION=$(curl -s https://nodejs.org/dist/index.json | grep -o '"version":"v[0-9.]*"' | head -1 | grep -o 'v[0-9.]*')
-wget -q https://nodejs.org/dist/${NODE_VERSION}/node-${NODE_VERSION}-linux-x64.tar.xz
-tar -xf node-${NODE_VERSION}-linux-x64.tar.xz
-rm node-${NODE_VERSION}-linux-x64.tar.xz
-ln -sf node-${NODE_VERSION}-linux-x64 node
-echo 'PATH=$PATH:/opt/node/bin/' >> /etc/profile
-PATH=$PATH:/opt/node/bin/
-npm install -g pnpm
+if [ -z "$DOMAIN" ]; then
+    echo -e ${GRN} "Installing without TLS - exposing port 3000 directly" ${DEF}
+    sed -i 's|"127.0.0.1:3000:3000"|"3000:3000"|' /opt/umami/docker-compose.yml
+fi
 
-echo -e ${BLU} "Building Umami from source..." ${DEF}
-cd /opt
-git clone https://github.com/umami-software/umami.git
-cd umami
+docker compose up -d || oca_fail "umami did not start (docker compose up failed)"
 
-cat > .env <<-EOF
-DATABASE_URL=postgresql://${PGUSER}:${PGPASS}@localhost:5432/umami
-EOF
-
-pnpm install
-pnpm build
-npm install -g pm2
-pm2 start pnpm --name umami -- start
-pm2 startup
-pm2 save
+echo -e ${BLU} "Waiting for Umami to start..." ${DEF}
+for i in $(seq 1 36); do
+    curl -s -o /dev/null -f http://127.0.0.1:3000/api/heartbeat && break
+    sleep 5
+done
+curl -s -o /dev/null -f http://127.0.0.1:3000/api/heartbeat \
+    || oca_fail "Umami does not answer on port 3000. Check: cd /opt/umami && docker compose logs"
 
 if [ -n "$DOMAIN" ]; then
     echo -e ${BLU} "Setting up Caddy reverse proxy with TLS..." ${DEF}
@@ -281,16 +297,17 @@ First-time setup:
   4. Add your website to start tracking
 
 Manage Umami:
-  pm2 status                    # Check status
-  pm2 logs umami                # View logs
-  pm2 restart umami             # Restart
-  cd /opt/umami && git pull && pnpm install && pnpm build && pm2 restart umami  # Update
+  cd /opt/umami
+  docker compose ps              # Check status
+  docker compose logs -f         # View logs
+  docker compose restart         # Restart
+  docker compose pull && docker compose up -d  # Update
 
-Database: PostgreSQL 16
+Database: PostgreSQL 16 in the "db" container (Docker volume umami-db-data)
   User: ${PGUSER}
   Database: umami
 
-Configuration: /opt/umami/.env
+Configuration: /opt/umami/.env and /opt/umami/docker-compose.yml
 
 Documentation: https://umami.is/docs
 
