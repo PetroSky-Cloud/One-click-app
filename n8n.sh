@@ -206,9 +206,16 @@ POSTGRES_NON_ROOT_USER=${POSTGRES_NON_ROOT_USER}
 POSTGRES_NON_ROOT_PASSWORD=${POSTGRES_NON_ROOT_PASSWORD}
 EOF
 
-N8N_COOKIE_LINE=""
+# n8n must know its public address, otherwise webhook and OAuth callback URLs point at localhost.
 if [ -z "$DOMAIN" ]; then
-    N8N_COOKIE_LINE="- N8N_SECURE_COOKIE=false"
+    N8N_URL_LINES="- N8N_SECURE_COOKIE=false
+      - WEBHOOK_URL=http://${MYIP}:5678/"
+else
+    N8N_URL_LINES="- N8N_HOST=${DOMAIN}
+      - N8N_PROTOCOL=https
+      - WEBHOOK_URL=https://${DOMAIN}/
+      - N8N_EDITOR_BASE_URL=https://${DOMAIN}/
+      - N8N_PROXY_HOPS=1"
 fi
 
 cat > docker-compose.yml <<- EOF
@@ -239,7 +246,7 @@ services:
     image: docker.n8n.io/n8nio/n8n
     restart: always
     environment:
-      ${N8N_COOKIE_LINE}
+      ${N8N_URL_LINES}
       - DB_TYPE=postgresdb
       - DB_POSTGRESDB_HOST=postgres
       - DB_POSTGRESDB_PORT=5432
