@@ -42,5 +42,16 @@ cp -r init "$tmp/init-before" && bash tools/gen-init.sh && diff -rq init "$tmp/i
     || { cat "$tmp/gen"; cp "$tmp"/init-before/*.sh init/; note "init/*.sh differ from the generator output (run tools/gen-init.sh and commit)"; }
 [ -e init/stirling-pdf-test.sh ] && note "init/stirling-pdf-test.sh is back (old-style test template)"
 
+# Fixes that must not come back.
+grep -q -- '--name "\${ADMIN_FULLNAME}"' gitea.sh && note "gitea.sh: --name together with --username (Gitea refuses the pair)"
+grep -q 'setup_22' clawdbot.sh && note "clawdbot.sh: Node.js 22 (OpenClaw needs 24.16 or newer)"
+grep -q '^RC_COMPOSE_FILES=.*compose.nats.yml' rocketchat.sh || note "rocketchat.sh: compose.nats.yml is not in the compose file set"
+grep -q 'docker compose -f compose' rocketchat.sh && note "rocketchat.sh: a compose command with its own -f list (use COMPOSE_FILE from .env)"
+grep -q 'upstream example secrets' supabase.sh || note "supabase.sh: the check for upstream example secrets is gone"
+grep -q -i 'insecure installation\|HTTP only' nextcloud.sh && note "nextcloud.sh: offers an installation without a domain (its setup refuses an IP address)"
+grep -q "'8081:3000'" typebot.sh && note "typebot.sh: viewer port published on all interfaces"
+# An install command piped into a filter loses its exit status: a failed install looks like success.
+grep -n -E '(npm|pip3?|apt-get|oca_apt_get|pnpm) (-[a-zA-Z-]+ )*install[^#]*\|[[:space:]]*(grep|head|tail)' *.sh | grep . && note "an install command is piped into grep/head/tail (its failure is hidden)"
+
 [ "$fail" -eq 0 ] && echo "static: PASS" || echo "static: FAIL"
 exit "$fail"
