@@ -21,12 +21,17 @@ Conf directives (one per line, shell-style quoting, # comments):
     pre    <ip|domain|both> "<shell command>"      run before the installer (prepare the VM for a check)
     set    <timeout|wait|poll> <seconds>           installer limit / pause before checks / url polling
 $IP, $DOMAIN and $DOMAIN2 are replaced in answers and urls and exported to cmd.
+
+Environment SMOKE_START=profile starts the installer the way the older cloud-init templates do:
+the installer is saved as /etc/profile.d/install.sh and root opens an interactive login shell,
+which loads that file. The default (SMOKE_START=run) executes "bash <installer>".
 """
 import os
 import pty
 import re
 import select
 import shlex
+import shutil
 import signal
 import string
 import subprocess
@@ -113,13 +118,19 @@ def main():
 
     # The first-login trigger a real VM has; installers remove it when they are done.
     trigger = "/etc/profile.d/install.sh"
-    with open(trigger, "w") as fh:
-        fh.write("# smoke-test placeholder\n")
+    start = os.environ.get("SMOKE_START", "run")
+    if start == "profile":
+        shutil.copyfile(installer, trigger)
+    else:
+        with open(trigger, "w") as fh:
+            fh.write("# smoke-test placeholder\n")
 
     log = open(f"/root/smoke-{app}-{mode}.log", "wb")
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir("/root")
+        if start == "profile":
+            os.execvpe("bash", ["bash", "--login", "-i"], inst_env)
         os.execvpe("bash", ["bash", installer], inst_env)
 
     buf, pos, rc = b"", 0, None
@@ -127,6 +138,7 @@ def main():
     deadline = time.time() + opts["timeout"]
     last_out = time.time()
     problem = None
+    left_shell = False
     while True:
         ready, _, _ = select.select([fd], [], [], 1.0)
         if ready:
@@ -146,6 +158,12 @@ def main():
             pos = len(buf)
             pending.pop(0)
             continue
+        # Login-shell start: when the installer has ended (trigger gone, or it said so), leave the shell.
+        if start == "profile" and not left_shell and not pending and time.time() - last_out > 5:
+            seen = ANSI.sub("", buf.decode(errors="replace"))
+            if not os.path.exists(trigger) or re.search(r"Log in again as root to retry|is already installed", seen):
+                os.write(fd, b"exit\n")
+                left_shell = True
         done, status = os.waitpid(pid, os.WNOHANG)
         if done:
             rc = os.waitstatus_to_exitcode(status)
@@ -178,6 +196,9 @@ def main():
     banner = "yes" if re.search(r"(?i)install(ation)? (is )?complete|successfully installed", whole) else "no"
     trig = "present" if os.path.exists(trigger) else "removed"
     facts = f"rc={rc} banner={banner} trigger={trig}"
+    if start == "profile":
+        # The login shell must have survived the installer and ended only at our "exit".
+        facts += " shell=" + ("alive" if left_shell else "ENDED-BY-INSTALLER")
     if pending:
         finish(app, mode, "HARNESS", f"prompt never seen: {pending[0][0].pattern} ({facts})")
 
