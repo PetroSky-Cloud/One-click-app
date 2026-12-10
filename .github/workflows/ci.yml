@@ -1,0 +1,18 @@
+name: ci
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    # GitHub-hosted runner only: this repository is public.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Static checks
+        run: bash tests/static.sh
+      - name: Common block tests
+        run: if [ -f tests/common-test.sh ]; then bash tests/common-test.sh; fi
+      - name: Init template tests
+        run: if [ -f tests/render-init.sh ]; then bash tests/render-init.sh; fi

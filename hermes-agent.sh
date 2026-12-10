@@ -113,16 +113,54 @@ normalize_inputs() {
     esac
 }
 
+# apt-get that waits while another package job holds a lock (the automatic updates right after first boot).
+apt_wait() {
+    local out
+    out=$(mktemp)
+    # shellcheck disable=SC2034
+    for try in $(seq 1 60); do
+        if DEBIAN_FRONTEND=noninteractive LC_ALL=C apt-get -o DPkg::Lock::Timeout=600 "$@" > "$out" 2>&1; then
+            rm -f "$out"
+            return 0
+        fi
+        if ! grep -q -i -E "could not get lock|unable to (acquire|lock)" "$out"; then
+            cat "$out" >&2
+            rm -f "$out"
+            return 1
+        fi
+        sleep 10
+    done
+    cat "$out" >&2
+    rm -f "$out"
+    return 1
+}
+
+# One run at a time: a second root login while the installer works must not start a second install.
+single_run_lock() {
+    local lock=/run/oca-hermes-agent.pid pid="" since=""
+    started_at() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'; }
+    if ! ( set -o noclobber; echo "$$ $(started_at $$)" > "$lock" ) 2>/dev/null; then
+        read -r pid since < "$lock" || true
+        if [ -n "$pid" ] && [ -n "$since" ] && [ "$(started_at "$pid")" = "$since" ]; then
+            echo "The Hermes Agent installer is already running in another session. Wait for it to finish." >&2
+            # Not 0: the first-login trigger removes itself after a successful run, and this was none.
+            exit 1
+        fi
+        echo "$$ $(started_at $$)" > "$lock"
+    fi
+    trap 'rm -f /run/oca-hermes-agent.pid' EXIT
+}
+
 install_base_packages() {
     log "Installing VPS baseline packages"
     export DEBIAN_FRONTEND=noninteractive
 
     systemctl stop unattended-upgrades.service 2>/dev/null || true
-    apt-get update -qq
-    apt-get -qqy install \
+    apt_wait update -qq
+    apt_wait -qqy install \
         bash ca-certificates curl wget git net-tools \
         ufw fail2ban unattended-upgrades ripgrep ffmpeg \
-        build-essential python3-dev libffi-dev >/dev/null
+        build-essential python3-dev libffi-dev
 
     cat > /etc/apt/apt.conf.d/20auto-upgrades <<'APT'
 APT::Periodic::Update-Package-Lists "1";
@@ -226,11 +264,9 @@ create_runtime_user() {
     refresh_runtime_paths
     passwd -l "$HERMES_USER" >/dev/null 2>&1 || true
 
-    local group
-    group="$(runtime_group)"
-    install -d -o "$HERMES_USER" -g "$group" -m 700 "$HERMES_HOME"
-    install -d -o "$HERMES_USER" -g "$group" -m 700 "$HERMES_WORKSPACE"
-    install -d -o "$HERMES_USER" -g "$group" -m 700 "$HERMES_BACKUP_DIR"
+    # Created as the runtime user (not by root), like everything else inside its home.
+    # shellcheck disable=SC2016
+    run_as_hermes bash -c 'mkdir -p "$@" && chmod 700 "$@"' bash "$HERMES_HOME" "$HERMES_WORKSPACE" "$HERMES_BACKUP_DIR"
 }
 
 install_hermes_agent() {
@@ -274,7 +310,7 @@ install_hermes_agent() {
 find_hermes_npx() {
     local candidate
 
-    for candidate in "${HERMES_HOME}/node/bin/npx" "${HERMES_HOME_DIR}/.local/bin/npx"; do
+    for candidate in "${HERMES_HOME}/node/bin/npx" "${HERMES_HOME}"/tools/node-*/bin/npx "${HERMES_HOME_DIR}/.local/bin/npx"; do
         if [ -x "$candidate" ]; then
             printf '%s\n' "$candidate"
             return 0
@@ -289,6 +325,10 @@ ensure_playwright_chromium() {
     install_dir="${HERMES_HOME}/hermes-agent"
 
     [ -d "$install_dir" ] || return 0
+    # Newer Hermes releases bring their own browser (~/.hermes/tools/chromium-*) and no longer ship
+    # Playwright in the project. Then there is nothing to set up here, and npx must not be left
+    # asking "Ok to proceed?" on the customer's terminal for a package to download.
+    [ -e "$install_dir/node_modules/.bin/playwright" ] || return 0
 
     if ! npx_cmd="$(find_hermes_npx)"; then
         log "WARNING: npx not found; skipping Playwright Chromium setup"
@@ -315,87 +355,84 @@ ensure_playwright_chromium() {
 
     log "Ensuring Playwright Chromium browser install"
     # shellcheck disable=SC2016
-    if ! run_as_hermes bash -c 'cd "$1"; npx playwright install chromium' bash "$install_dir" >> "$PLAYWRIGHT_LOG" 2>&1; then
+    if ! run_as_hermes bash -c 'cd "$1"; PATH="$2:$PATH" npx playwright install chromium' bash "$install_dir" "$npx_dir" >> "$PLAYWRIGHT_LOG" 2>&1; then
         log "WARNING: Playwright Chromium browser setup failed; see ${PLAYWRIGHT_LOG}"
         return 0
     fi
     log "Playwright Chromium browser ready"
 }
 
+# Name of the gateway's system service file. Upstream adds a suffix (hermes-gateway-<id>.service).
+gateway_unit() {
+    local unit
+    unit=$(ls /etc/systemd/system/hermes-gateway*.service 2>/dev/null | head -n 1)
+    [ -n "$unit" ] && printf '%s\n' "${unit##*/}"
+}
+
+# Install the gateway's system service now, while the Hermes files are still exactly what the
+# official installer wrote. This is the only moment root runs a file that belongs to the runtime
+# user: later, an agent that was tricked into changing its own files must not be able to get root
+# that way. The service is neither started nor enabled; the customer does that after setting up
+# messaging, with "hermes gateway start --system" (see the wrapper below).
+install_gateway_service() {
+    local unit
+    log "Installing the Hermes gateway system service (not started)"
+    if ! env HOME="$HERMES_HOME_DIR" HERMES_HOME="$HERMES_HOME" \
+        "$HERMES_BIN" gateway install --system --run-as-user "$HERMES_USER" --no-start-now < /dev/null >> "$LOG_FILE" 2>&1; then
+        log "WARNING: the gateway service could not be installed; see ${LOG_FILE}"
+        return 0
+    fi
+    unit="$(gateway_unit || true)"
+    if [ -z "$unit" ]; then
+        log "WARNING: gateway install reported success but no hermes-gateway*.service file exists"
+        return 0
+    fi
+    # Whatever upstream's defaults are, leave it stopped and off until the customer starts it.
+    systemctl disable --now "$unit" >/dev/null 2>&1 || true
+    # Root ran the Hermes program with HOME set to the runtime user's home: hand back anything it created there.
+    chown -hR "$HERMES_USER:$(runtime_group)" "$HERMES_HOME_DIR"
+    log "Gateway service installed: ${unit}"
+}
+
 sanitize_env_value() {
     printf '%s' "$1" | tr -d '\r\n'
 }
 
-is_placeholder_value() {
-    local value="$1"
-    value="${value%\"}"
-    value="${value#\"}"
-    value="${value%\'}"
-    value="${value#\'}"
-
-    case "$value" in
-        ""|your-*|YOUR_*|changeme|CHANGE_ME|placeholder)
-            return 0
-            ;;
-    esac
-    return 1
-}
-
+# Set KEY=value in the runtime user's .env unless a real value is already there.
+# The file lives in that user's home, so every access happens AS that user: a link planted
+# there can then never make root create, change or hand over another file.
 upsert_env_var() {
-    local key="$1"
-    local value="$2"
-    local clean existing tmp group
-
-    clean="$(sanitize_env_value "$value")"
+    local key="$1" clean
+    clean="$(sanitize_env_value "$2")"
     [ -n "$clean" ] || return 0
 
-    group="$(runtime_group)"
-    touch "$HERMES_ENV_FILE"
-    chown "$HERMES_USER:$group" "$HERMES_ENV_FILE"
-    chmod 600 "$HERMES_ENV_FILE"
-
-    if grep -qE "^${key}=" "$HERMES_ENV_FILE"; then
-        existing="$(awk -F= -v key="$key" '$1 == key {print substr($0, length(key) + 2); exit}' "$HERMES_ENV_FILE")"
-        if ! is_placeholder_value "$existing"; then
-            return 0
+    # shellcheck disable=SC2016
+    run_as_hermes bash -c '
+        file="$1"; key="$2"; value="$3"; q=$(printf "\047")
+        umask 077
+        touch "$file" || exit 1
+        chmod 600 "$file" || exit 1
+        if grep -q "^${key}=" "$file"; then
+            existing=$(grep -m 1 "^${key}=" "$file"); existing=${existing#*=}
+            existing=${existing%\"}; existing=${existing#\"}; existing=${existing%"$q"}; existing=${existing#"$q"}
+            case "$existing" in
+                ""|your-*|YOUR_*|changeme|CHANGE_ME|placeholder) ;;
+                *) exit 0 ;;
+            esac
+            tmp=$(mktemp "${file}.XXXXXX") || exit 1
+            grep -v "^${key}=" "$file" > "$tmp"
+            printf "%s=%s\n" "$key" "$value" >> "$tmp"
+            mv -f "$tmp" "$file"
+        else
+            printf "%s=%s\n" "$key" "$value" >> "$file"
         fi
-
-        tmp="$(mktemp)"
-        awk -v key="$key" -v value="$clean" '
-            BEGIN { done = 0 }
-            $0 ~ "^" key "=" {
-                if (!done) {
-                    print key "=" value
-                    done = 1
-                }
-                next
-            }
-            { print }
-            END {
-                if (!done) {
-                    print key "=" value
-                }
-            }
-        ' "$HERMES_ENV_FILE" > "$tmp"
-        install -o "$HERMES_USER" -g "$group" -m 600 "$tmp" "$HERMES_ENV_FILE"
-        rm -f "$tmp"
-        return 0
-    fi
-
-    printf '%s=%s\n' "$key" "$clean" >> "$HERMES_ENV_FILE"
-    chown "$HERMES_USER:$group" "$HERMES_ENV_FILE"
-    chmod 600 "$HERMES_ENV_FILE"
+    ' bash "$HERMES_ENV_FILE" "$key" "$clean"
 }
 
 write_initial_hermes_env() {
     log "Writing Hermes environment defaults under ${HERMES_ENV_FILE}"
 
-    local group
-    group="$(runtime_group)"
-    install -d -o "$HERMES_USER" -g "$group" -m 700 "$HERMES_HOME"
-    touch "$HERMES_ENV_FILE"
-    chown "$HERMES_USER:$group" "$HERMES_ENV_FILE"
-    chmod 600 "$HERMES_ENV_FILE"
+    run_as_hermes mkdir -p "$HERMES_HOME"
 
     case "$LLM_PROVIDER" in
         openrouter) upsert_env_var OPENROUTER_API_KEY "$LLM_API_KEY" ;;
@@ -428,25 +465,43 @@ fi
 
 if [ ! -d "\$HERMES_WORKSPACE" ]; then
     if [ "\$(id -u)" -eq 0 ]; then
-        install -d -o "\$HERMES_USER" -g "\$(id -gn "\$HERMES_USER")" -m 700 "\$HERMES_WORKSPACE"
+        runuser -u "\$HERMES_USER" -- mkdir -p "\$HERMES_WORKSPACE"
     elif [ "\$(id -un)" = "\$HERMES_USER" ]; then
         mkdir -p "\$HERMES_WORKSPACE"
     fi
 fi
 
-needs_root=false
+# "hermes gateway ... --system" manages the system service and therefore needs root.
+# Root does the everyday part (start, stop, restart, status) with systemctl and does NOT run the
+# Hermes program: that file belongs to \$HERMES_USER, so an agent that was tricked into changing
+# it would otherwise get root the next time one of these commands is typed.
+system_cmd=false
 if [ "\${1:-}" = "gateway" ]; then
     for arg in "\$@"; do
-        if [ "\$arg" = "--system" ]; then
-            needs_root=true
-            break
-        fi
+        [ "\$arg" = "--system" ] && system_cmd=true
     done
 fi
 
-if [ "\$(id -u)" -eq 0 ] && [ "\$needs_root" = true ]; then
-    cd "\$HERMES_WORKSPACE"
-    exec env HOME="\$HERMES_HOME_DIR" HERMES_HOME="\$HERMES_HOME" PATH="\$HERMES_PATH:\$PATH" "\$HERMES_BIN" "\$@"
+if [ "\$(id -u)" -eq 0 ] && [ "\$system_cmd" = true ]; then
+    unit=\$(ls /etc/systemd/system/hermes-gateway*.service 2>/dev/null | head -n 1)
+    unit=\${unit##*/}
+    if [ -n "\$unit" ]; then
+        case "\${2:-}" in
+            start)   exec systemctl enable --now "\$unit" ;;
+            stop)    exec systemctl stop "\$unit" ;;
+            restart) exec systemctl restart "\$unit" ;;
+            status)  exec systemctl status --no-pager "\$unit" ;;
+        esac
+    fi
+    if [ "\${HERMES_ROOT_EXEC:-}" = "1" ]; then
+        cd "\$HERMES_WORKSPACE"
+        exec env HOME="\$HERMES_HOME_DIR" HERMES_HOME="\$HERMES_HOME" PATH="\$HERMES_PATH:\$PATH" "\$HERMES_BIN" "\$@"
+    fi
+    echo "This command would run the Hermes program as root. That program belongs to the user" >&2
+    echo "'\$HERMES_USER' and can be changed by the agent itself, so it is not run as root by default." >&2
+    echo "Everyday commands work without it: hermes gateway start|stop|restart|status --system" >&2
+    echo "If you trust the current files in \$HERMES_HOME_DIR, repeat the command with HERMES_ROOT_EXEC=1 in front." >&2
+    exit 1
 fi
 
 if [ "\$(id -un)" = "\$HERMES_USER" ]; then
@@ -496,14 +551,15 @@ BACKUP_DIR="${HERMES_BACKUP_DIR}"
 touch "\$LOG"; chmod 600 "\$LOG"
 {
     echo "=== \$(date -u +%FT%TZ) ==="
-    install -d -o "${HERMES_USER}" -g "$(runtime_group)" -m 700 "\$BACKUP_DIR"
+    # Everything inside the runtime user's home is done as that user, never as root.
+    runuser -u "${HERMES_USER}" -- mkdir -p "\$BACKUP_DIR"
     if [ -x "${HERMES_BIN}" ]; then
         runuser -u "${HERMES_USER}" -- env \\
             HOME="${HERMES_HOME_DIR}" \\
             HERMES_HOME="${HERMES_HOME}" \\
             PATH="${HERMES_HOME_DIR}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \\
             "${HERMES_BIN}" backup --output "\$BACKUP_DIR" || echo "Hermes backup failed"
-        find "\$BACKUP_DIR" -type f -name 'hermes-backup-*.zip' -mtime +14 -delete
+        runuser -u "${HERMES_USER}" -- find "\$BACKUP_DIR" -type f -name 'hermes-backup-*.zip' -mtime +14 -delete
     fi
 } >> "\$LOG" 2>&1
 CRON
@@ -520,11 +576,12 @@ HERMES_ENV_FILE="${HERMES_ENV_FILE}"
 HERMES_WRAPPER="${ROOT_WRAPPER}"
 
 [ -x "\$HERMES_WRAPPER" ] || exit 0
-version=\$("\$HERMES_WRAPPER" version 2>/dev/null | grep -oE 'v?[0-9]+\\.[0-9]+\\.[0-9a-z.-]+' | head -1)
+version=\$("\$HERMES_WRAPPER" --version 2>/dev/null | grep -oE 'v?[0-9]+\\.[0-9]+\\.[0-9a-z.-]+' | head -1)
 llm=no; grep -qE '^[A-Z_]+API_KEY=..*' "\$HERMES_ENV_FILE" 2>/dev/null && llm=yes
 channels=no; grep -qE '^(TELEGRAM|DISCORD|SLACK)_BOT_TOKEN=..*|^WHATSAPP_ENABLED=..*' "\$HERMES_ENV_FILE" 2>/dev/null && channels=yes
 gw=absent
-{ [ -f /etc/systemd/system/hermes-gateway.service ] || [ -f "\$HERMES_HOME_DIR/.config/systemd/user/hermes-gateway.service" ]; } && gw=installed
+{ ls /etc/systemd/system/hermes-gateway*.service >/dev/null 2>&1 || ls "\$HERMES_HOME_DIR"/.config/systemd/user/hermes-gateway*.service >/dev/null 2>&1; } && gw=installed
+systemctl is-active --quiet 'hermes-gateway*.service' 2>/dev/null && gw=running
 printf '\\n  Hermes %-10s  Runtime: %s   LLM: %s   Channels: %s   Gateway: %s\\n' "\${version:-unknown}" "\$HERMES_USER" "\$llm" "\$channels" "\$gw"
 printf '  Quick: hermes  |  hermes doctor  |  hermes update\\n\\n'
 MOTD
@@ -563,12 +620,13 @@ PATHS
 
 GATEWAY SERVICE
 ===============
-    Do not run the gateway as root. After configuring messaging allowlists or
-    pairing, install the VPS boot-time service like this:
+    The gateway's system service is already installed. It runs as the user
+    ${HERMES_USER}, never as root, and is not started yet. After configuring
+    messaging allowlists or pairing:
 
-        hermes gateway install --system --run-as-user ${HERMES_USER}
-        hermes gateway start --system
+        hermes gateway start --system      # start now and at every boot
         hermes gateway status --system
+        hermes gateway stop --system
 
 COMMANDS
 ========
@@ -594,7 +652,8 @@ RESOURCES
 README
     chmod 0644 /root/README.txt
 
-    install -o "$HERMES_USER" -g "$(runtime_group)" -m 0644 /root/README.txt "${HERMES_HOME_DIR}/README.txt"
+    # shellcheck disable=SC2016
+    run_as_hermes bash -c 'cat > "$1"' bash "${HERMES_HOME_DIR}/README.txt" < /root/README.txt
 }
 
 run_doctor() {
@@ -623,16 +682,16 @@ main() {
         . "$CONFIG_FILE"
     fi
     normalize_inputs
+    single_run_lock
 
     if [ -f "$DONE_MARKER" ]; then
         rm -f /etc/profile.d/install.sh
         if id "$HERMES_USER" >/dev/null 2>&1; then
             refresh_runtime_paths
             install_base_packages
-            install -d -o "$HERMES_USER" -g "$(runtime_group)" -m 700 "$HERMES_WORKSPACE"
+            run_as_hermes mkdir -p "$HERMES_WORKSPACE"
             write_initial_hermes_env
             write_root_wrapper
-            ensure_playwright_chromium
             write_cron_jobs
             write_motd
             write_readme
@@ -654,6 +713,7 @@ main() {
     install_hermes_agent
     ensure_playwright_chromium
     write_initial_hermes_env
+    install_gateway_service
     write_root_wrapper
     write_cron_jobs
     write_motd

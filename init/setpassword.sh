@@ -3,10 +3,20 @@
 apt-get update
 apt-get install -y wget bash curl net-tools
 
-SERVICE_PASSWORD="{$service.password}"
-SERVICE_DOMAIN="{$service.domain}"
-CONFIG_PASSWORD="{$config.password}"
-CONFIG_USER="{$config.ciuser}"
+# Values from WHMCS. Each is read through a quoted here-document, so the shell
+# interprets no character of it (a password may hold dollar signs, quotes, backticks, spaces).
+IFS= read -r SERVICE_PASSWORD <<'OCA_VALUE_END'
+{$service.password}
+OCA_VALUE_END
+IFS= read -r SERVICE_DOMAIN <<'OCA_VALUE_END'
+{$service.domain}
+OCA_VALUE_END
+IFS= read -r CONFIG_PASSWORD <<'OCA_VALUE_END'
+{$config.password}
+OCA_VALUE_END
+IFS= read -r CONFIG_USER <<'OCA_VALUE_END'
+{$config.ciuser}
+OCA_VALUE_END
 
 {literal}
 set -euo pipefail
@@ -26,7 +36,7 @@ elif [ -n "$SERVICE_PASSWORD" ] && [ "$SERVICE_PASSWORD" != "{service.password}"
 fi
 
 if [ -n "$PASSWORD_TO_USE" ]; then
-    echo "root:$PASSWORD_TO_USE" | chpasswd > /dev/null 2>&1
+    printf '%s\n' "root:$PASSWORD_TO_USE" | chpasswd > /dev/null 2>&1
     echo "[$(date)] Root password updated"
 else
     echo "[$(date)] WARNING: No password configured!"
@@ -35,7 +45,7 @@ fi
 if [ -n "$CONFIG_USER" ] && [ "$CONFIG_USER" != "{config.ciuser}" ] && [ "$CONFIG_USER" != "root" ]; then
     if [ -n "$PASSWORD_TO_USE" ]; then
         useradd -m -s /bin/bash "$CONFIG_USER" 2>/dev/null || true
-        echo "$CONFIG_USER:$PASSWORD_TO_USE" | chpasswd > /dev/null 2>&1
+        printf '%s\n' "$CONFIG_USER:$PASSWORD_TO_USE" | chpasswd > /dev/null 2>&1
         usermod -aG sudo "$CONFIG_USER"
         echo "[$(date)] Created user: $CONFIG_USER"
     fi
