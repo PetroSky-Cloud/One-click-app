@@ -207,6 +207,8 @@ services:
       APP_SECRET: '${APP_SECRET}'
       DATABASE_URL: 'postgresql://docmost:${POSTGRES_PASSWORD}@db:5432/docmost?schema=public'
       REDIS_URL: 'redis://redis:6379'
+    volumes:
+      - docmost-data:/app/data/storage
     restart: unless-stopped
 
   db:
@@ -226,6 +228,7 @@ services:
     restart: unless-stopped
 
 volumes:
+  docmost-data:
   docmost-db:
 EOFCOMPOSE
 
