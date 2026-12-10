@@ -231,7 +231,8 @@ echo -e ${BLU} "Downloading Jitsi Docker Compose..." ${DEF}
 JITSI_RELEASE=stable-11509-2
 wget -q -O jitsi.zip "https://github.com/jitsi/docker-jitsi-meet/zipball/${JITSI_RELEASE}" \
     || oca_fail "Jitsi could not be downloaded from GitHub"
-unzip -q jitsi.zip
+# -o: a second run after a failed first one must not stop at "replace?" questions.
+unzip -qo jitsi.zip
 cd jitsi-docker-jitsi-meet*
 
 cat > .env <<- EOF

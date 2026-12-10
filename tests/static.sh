@@ -47,6 +47,8 @@ cp -r init "$tmp/init-before" && bash tools/gen-init.sh && diff -rq init "$tmp/i
 [ -e init/stirling-pdf-test.sh ] && note "init/stirling-pdf-test.sh is back (old-style test template)"
 
 # Fixes that must not come back.
+grep -q 'unzip -q jitsi.zip' jitsi.sh && note "jitsi.sh: unzip asks before overwriting on a second run (use -qo)"
+grep -q 'create-profile.*|| true' penpot.sh && note "penpot.sh: a failed first-user creation is hidden"
 grep -n 'apt-get' hermes-agent.sh | grep -v 'apt_wait\|^[0-9]*:#\|DPkg::Lock' | grep -q . && note "hermes-agent.sh: apt-get called without the lock wait (apt_wait)"
 grep -q -- '--name "\${ADMIN_FULLNAME}"' gitea.sh && note "gitea.sh: --name together with --username (Gitea refuses the pair)"
 grep -q 'setup_22' clawdbot.sh && note "clawdbot.sh: Node.js 22 (OpenClaw needs 24.16 or newer)"

@@ -277,7 +277,18 @@ echo -e ${BLU} "Waiting for containers to start..." ${DEF}
 sleep 60
 
 echo -e ${BLU} "Creating admin user..." ${DEF}
-docker exec penpot-penpot-backend-1 python3 manage.py create-profile -e "$EMAIL" -p "$PASSWORD" -n "$FULLNAME" 2>/dev/null || true
+# The backend needs a while after its start: try for up to five minutes, and stop if the first
+# user cannot be created (an existing one, on a second run, is fine).
+PROFILE_OK=""
+for i in $(seq 1 30); do
+    PROFILE_OUT=$(docker exec penpot-penpot-backend-1 python3 manage.py create-profile -e "$EMAIL" -p "$PASSWORD" -n "$FULLNAME" 2>&1) && { PROFILE_OK=1; break; }
+    echo "$PROFILE_OUT" | grep -qi "already" && { PROFILE_OK=1; break; }
+    sleep 10
+done
+if [ -z "$PROFILE_OK" ]; then
+    echo "$PROFILE_OUT" | tail -n 5
+    oca_fail "The first Penpot user could not be created"
+fi
 
 echo
 echo -e "${GRN}========================================================================${DEF}"
