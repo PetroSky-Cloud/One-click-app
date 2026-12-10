@@ -25,5 +25,16 @@ fi
 
 # 3. Assertions added with each fix (one line per fix).
 
+# Every installer carries the common block, identical to lib/common.sh (hermes-agent.sh has its own framework).
+for f in *.sh; do
+    case "$f" in caddy.sh|docker.sh|hermes-agent.sh) continue ;; esac
+    grep -q '^OCA_APP=' "$f" || note "$f: OCA_APP not set"
+    grep -q '^OCA_APP_DIR=' "$f" || note "$f: OCA_APP_DIR not set"
+    sed -n '/^# >>> oca-common/,/^# <<< oca-common/p' "$f" | cmp -s - lib/common.sh || note "$f: common block differs from lib/common.sh (run tools/sync-common.sh)"
+    grep -q '^oca_done$' "$f" || note "$f: does not end the installation with oca_done"
+    grep -q 'One-click-app/main/docker.sh' "$f" && note "$f: installs Docker without oca_install_docker"
+    grep -n 'profile\.d/install\.sh' "$f" | grep -v 'OCA_TRIGGER=' | grep -q . && note "$f: touches the first-login trigger directly"
+done
+
 [ "$fail" -eq 0 ] && echo "static: PASS" || echo "static: FAIL"
 exit "$fail"
