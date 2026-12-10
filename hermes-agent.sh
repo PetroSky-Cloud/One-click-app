@@ -113,16 +113,54 @@ normalize_inputs() {
     esac
 }
 
+# apt-get that waits while another package job holds a lock (the automatic updates right after first boot).
+apt_wait() {
+    local out
+    out=$(mktemp)
+    # shellcheck disable=SC2034
+    for try in $(seq 1 60); do
+        if DEBIAN_FRONTEND=noninteractive LC_ALL=C apt-get -o DPkg::Lock::Timeout=600 "$@" > "$out" 2>&1; then
+            rm -f "$out"
+            return 0
+        fi
+        if ! grep -q -i -E "could not get lock|unable to (acquire|lock)" "$out"; then
+            cat "$out" >&2
+            rm -f "$out"
+            return 1
+        fi
+        sleep 10
+    done
+    cat "$out" >&2
+    rm -f "$out"
+    return 1
+}
+
+# One run at a time: a second root login while the installer works must not start a second install.
+single_run_lock() {
+    local lock=/run/oca-hermes-agent.pid pid="" since=""
+    started_at() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'; }
+    if ! ( set -o noclobber; echo "$$ $(started_at $$)" > "$lock" ) 2>/dev/null; then
+        read -r pid since < "$lock" || true
+        if [ -n "$pid" ] && [ -n "$since" ] && [ "$(started_at "$pid")" = "$since" ]; then
+            echo "The Hermes Agent installer is already running in another session. Wait for it to finish." >&2
+            # Not 0: the first-login trigger removes itself after a successful run, and this was none.
+            exit 1
+        fi
+        echo "$$ $(started_at $$)" > "$lock"
+    fi
+    trap 'rm -f /run/oca-hermes-agent.pid' EXIT
+}
+
 install_base_packages() {
     log "Installing VPS baseline packages"
     export DEBIAN_FRONTEND=noninteractive
 
     systemctl stop unattended-upgrades.service 2>/dev/null || true
-    apt-get update -qq
-    apt-get -qqy install \
+    apt_wait update -qq
+    apt_wait -qqy install \
         bash ca-certificates curl wget git net-tools \
         ufw fail2ban unattended-upgrades ripgrep ffmpeg \
-        build-essential python3-dev libffi-dev >/dev/null
+        build-essential python3-dev libffi-dev
 
     cat > /etc/apt/apt.conf.d/20auto-upgrades <<'APT'
 APT::Periodic::Update-Package-Lists "1";
@@ -226,11 +264,9 @@ create_runtime_user() {
     refresh_runtime_paths
     passwd -l "$HERMES_USER" >/dev/null 2>&1 || true
 
-    local group
-    group="$(runtime_group)"
-    install -d -o "$HERMES_USER" -g "$group" -m 700 "$HERMES_HOME"
-    install -d -o "$HERMES_USER" -g "$group" -m 700 "$HERMES_WORKSPACE"
-    install -d -o "$HERMES_USER" -g "$group" -m 700 "$HERMES_BACKUP_DIR"
+    # Created as the runtime user (not by root), like everything else inside its home.
+    # shellcheck disable=SC2016
+    run_as_hermes bash -c 'mkdir -p "$@" && chmod 700 "$@"' bash "$HERMES_HOME" "$HERMES_WORKSPACE" "$HERMES_BACKUP_DIR"
 }
 
 install_hermes_agent() {
@@ -354,7 +390,7 @@ install_gateway_service() {
     # Whatever upstream's defaults are, leave it stopped and off until the customer starts it.
     systemctl disable --now "$unit" >/dev/null 2>&1 || true
     # Root ran the Hermes program with HOME set to the runtime user's home: hand back anything it created there.
-    chown -R "$HERMES_USER:$(runtime_group)" "$HERMES_HOME_DIR"
+    chown -hR "$HERMES_USER:$(runtime_group)" "$HERMES_HOME_DIR"
     log "Gateway service installed: ${unit}"
 }
 
@@ -362,76 +398,41 @@ sanitize_env_value() {
     printf '%s' "$1" | tr -d '\r\n'
 }
 
-is_placeholder_value() {
-    local value="$1"
-    value="${value%\"}"
-    value="${value#\"}"
-    value="${value%\'}"
-    value="${value#\'}"
-
-    case "$value" in
-        ""|your-*|YOUR_*|changeme|CHANGE_ME|placeholder)
-            return 0
-            ;;
-    esac
-    return 1
-}
-
+# Set KEY=value in the runtime user's .env unless a real value is already there.
+# The file lives in that user's home, so every access happens AS that user: a link planted
+# there can then never make root create, change or hand over another file.
 upsert_env_var() {
-    local key="$1"
-    local value="$2"
-    local clean existing tmp group
-
-    clean="$(sanitize_env_value "$value")"
+    local key="$1" clean
+    clean="$(sanitize_env_value "$2")"
     [ -n "$clean" ] || return 0
 
-    group="$(runtime_group)"
-    touch "$HERMES_ENV_FILE"
-    chown "$HERMES_USER:$group" "$HERMES_ENV_FILE"
-    chmod 600 "$HERMES_ENV_FILE"
-
-    if grep -qE "^${key}=" "$HERMES_ENV_FILE"; then
-        existing="$(awk -F= -v key="$key" '$1 == key {print substr($0, length(key) + 2); exit}' "$HERMES_ENV_FILE")"
-        if ! is_placeholder_value "$existing"; then
-            return 0
+    # shellcheck disable=SC2016
+    run_as_hermes bash -c '
+        file="$1"; key="$2"; value="$3"; q=$(printf "\047")
+        umask 077
+        touch "$file" || exit 1
+        chmod 600 "$file" || exit 1
+        if grep -q "^${key}=" "$file"; then
+            existing=$(grep -m 1 "^${key}=" "$file"); existing=${existing#*=}
+            existing=${existing%\"}; existing=${existing#\"}; existing=${existing%"$q"}; existing=${existing#"$q"}
+            case "$existing" in
+                ""|your-*|YOUR_*|changeme|CHANGE_ME|placeholder) ;;
+                *) exit 0 ;;
+            esac
+            tmp=$(mktemp "${file}.XXXXXX") || exit 1
+            grep -v "^${key}=" "$file" > "$tmp"
+            printf "%s=%s\n" "$key" "$value" >> "$tmp"
+            mv -f "$tmp" "$file"
+        else
+            printf "%s=%s\n" "$key" "$value" >> "$file"
         fi
-
-        tmp="$(mktemp)"
-        awk -v key="$key" -v value="$clean" '
-            BEGIN { done = 0 }
-            $0 ~ "^" key "=" {
-                if (!done) {
-                    print key "=" value
-                    done = 1
-                }
-                next
-            }
-            { print }
-            END {
-                if (!done) {
-                    print key "=" value
-                }
-            }
-        ' "$HERMES_ENV_FILE" > "$tmp"
-        install -o "$HERMES_USER" -g "$group" -m 600 "$tmp" "$HERMES_ENV_FILE"
-        rm -f "$tmp"
-        return 0
-    fi
-
-    printf '%s=%s\n' "$key" "$clean" >> "$HERMES_ENV_FILE"
-    chown "$HERMES_USER:$group" "$HERMES_ENV_FILE"
-    chmod 600 "$HERMES_ENV_FILE"
+    ' bash "$HERMES_ENV_FILE" "$key" "$clean"
 }
 
 write_initial_hermes_env() {
     log "Writing Hermes environment defaults under ${HERMES_ENV_FILE}"
 
-    local group
-    group="$(runtime_group)"
-    install -d -o "$HERMES_USER" -g "$group" -m 700 "$HERMES_HOME"
-    touch "$HERMES_ENV_FILE"
-    chown "$HERMES_USER:$group" "$HERMES_ENV_FILE"
-    chmod 600 "$HERMES_ENV_FILE"
+    run_as_hermes mkdir -p "$HERMES_HOME"
 
     case "$LLM_PROVIDER" in
         openrouter) upsert_env_var OPENROUTER_API_KEY "$LLM_API_KEY" ;;
@@ -464,7 +465,7 @@ fi
 
 if [ ! -d "\$HERMES_WORKSPACE" ]; then
     if [ "\$(id -u)" -eq 0 ]; then
-        install -d -o "\$HERMES_USER" -g "\$(id -gn "\$HERMES_USER")" -m 700 "\$HERMES_WORKSPACE"
+        runuser -u "\$HERMES_USER" -- mkdir -p "\$HERMES_WORKSPACE"
     elif [ "\$(id -un)" = "\$HERMES_USER" ]; then
         mkdir -p "\$HERMES_WORKSPACE"
     fi
@@ -550,14 +551,15 @@ BACKUP_DIR="${HERMES_BACKUP_DIR}"
 touch "\$LOG"; chmod 600 "\$LOG"
 {
     echo "=== \$(date -u +%FT%TZ) ==="
-    install -d -o "${HERMES_USER}" -g "$(runtime_group)" -m 700 "\$BACKUP_DIR"
+    # Everything inside the runtime user's home is done as that user, never as root.
+    runuser -u "${HERMES_USER}" -- mkdir -p "\$BACKUP_DIR"
     if [ -x "${HERMES_BIN}" ]; then
         runuser -u "${HERMES_USER}" -- env \\
             HOME="${HERMES_HOME_DIR}" \\
             HERMES_HOME="${HERMES_HOME}" \\
             PATH="${HERMES_HOME_DIR}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \\
             "${HERMES_BIN}" backup --output "\$BACKUP_DIR" || echo "Hermes backup failed"
-        find "\$BACKUP_DIR" -type f -name 'hermes-backup-*.zip' -mtime +14 -delete
+        runuser -u "${HERMES_USER}" -- find "\$BACKUP_DIR" -type f -name 'hermes-backup-*.zip' -mtime +14 -delete
     fi
 } >> "\$LOG" 2>&1
 CRON
@@ -650,7 +652,8 @@ RESOURCES
 README
     chmod 0644 /root/README.txt
 
-    install -o "$HERMES_USER" -g "$(runtime_group)" -m 0644 /root/README.txt "${HERMES_HOME_DIR}/README.txt"
+    # shellcheck disable=SC2016
+    run_as_hermes bash -c 'cat > "$1"' bash "${HERMES_HOME_DIR}/README.txt" < /root/README.txt
 }
 
 run_doctor() {
@@ -679,13 +682,14 @@ main() {
         . "$CONFIG_FILE"
     fi
     normalize_inputs
+    single_run_lock
 
     if [ -f "$DONE_MARKER" ]; then
         rm -f /etc/profile.d/install.sh
         if id "$HERMES_USER" >/dev/null 2>&1; then
             refresh_runtime_paths
             install_base_packages
-            install -d -o "$HERMES_USER" -g "$(runtime_group)" -m 700 "$HERMES_WORKSPACE"
+            run_as_hermes mkdir -p "$HERMES_WORKSPACE"
             write_initial_hermes_env
             write_root_wrapper
             write_cron_jobs
