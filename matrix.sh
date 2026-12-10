@@ -52,6 +52,24 @@ oca_public_ip() {
     return 1
 }
 
+# apt-get that waits while another package job holds a lock (the automatic updates right after first boot).
+oca_apt_get() {
+    local try err rc
+    err=$(mktemp) || return 1
+    for try in $(seq 1 60); do
+        DEBIAN_FRONTEND=noninteractive LC_ALL=C apt-get -o DPkg::Lock::Timeout=600 "$@" 2> "$err"
+        rc=$?
+        cat "$err" >&2
+        if [ "$rc" -eq 0 ] || ! grep -q -i -E "could not get lock|unable to (acquire|lock)" "$err"; then
+            rm -f "$err"
+            return "$rc"
+        fi
+        sleep 10
+    done
+    rm -f "$err"
+    return 1
+}
+
 # Install Docker and stop the installation if it is not usable afterwards.
 oca_install_docker() {
     curl -fsSL "$OCA_BASE_URL/docker.sh" | bash
@@ -119,8 +137,8 @@ DEF='\e[0m'
 
 echo -e "${BLU}Please wait, preparing the initial setup...${DEF}"
 
-apt-get update -qq
-apt-get -qqq -y install curl uuid-runtime net-tools bind9-host python3-yaml > /dev/null 2>&1
+oca_apt_get update -qq
+oca_apt_get -qqq -y install curl uuid-runtime net-tools bind9-host python3-yaml > /dev/null 2>&1
 
 MYIP=$(oca_public_ip)
 
@@ -206,11 +224,11 @@ oca_install_docker
 # Install Caddy (handles TLS automatically via Let's Encrypt)
 # Caddy will proxy: / -> Element (8080), /_matrix -> Synapse (8008), /_synapse -> Synapse (8008)
 echo -e "${BLU}Installing Caddy reverse proxy with automatic TLS...${DEF}"
-apt-get -qqq -y install debian-keyring debian-archive-keyring apt-transport-https > /dev/null 2>&1
+oca_apt_get -qqq -y install debian-keyring debian-archive-keyring apt-transport-https > /dev/null 2>&1
 curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg 2>/dev/null
 curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | tee /etc/apt/sources.list.d/caddy-stable.list > /dev/null
-apt-get update -qq
-apt-get -qqq -y install caddy > /dev/null 2>&1
+oca_apt_get update -qq
+oca_apt_get -qqq -y install caddy > /dev/null 2>&1
 
 # Generate secrets
 DB_PASSWORD=$(oca_secret DB_PASSWORD bash -c "uuidgen | tr -d '-'")

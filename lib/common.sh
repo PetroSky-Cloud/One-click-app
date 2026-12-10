@@ -49,6 +49,24 @@ oca_public_ip() {
     return 1
 }
 
+# apt-get that waits while another package job holds a lock (the automatic updates right after first boot).
+oca_apt_get() {
+    local try err rc
+    err=$(mktemp) || return 1
+    for try in $(seq 1 60); do
+        DEBIAN_FRONTEND=noninteractive LC_ALL=C apt-get -o DPkg::Lock::Timeout=600 "$@" 2> "$err"
+        rc=$?
+        cat "$err" >&2
+        if [ "$rc" -eq 0 ] || ! grep -q -i -E "could not get lock|unable to (acquire|lock)" "$err"; then
+            rm -f "$err"
+            return "$rc"
+        fi
+        sleep 10
+    done
+    rm -f "$err"
+    return 1
+}
+
 # Install Docker and stop the installation if it is not usable afterwards.
 oca_install_docker() {
     curl -fsSL "$OCA_BASE_URL/docker.sh" | bash

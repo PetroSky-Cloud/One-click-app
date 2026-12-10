@@ -7,7 +7,7 @@ if [ "${1:-}" != "--inside" ]; then
 fi
 
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq git curl >/dev/null 2>&1 \
+apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq git curl python3 sudo procps >/dev/null 2>&1 \
     || { echo "FAIL: could not install test tools in the container"; exit 1; }
 
 T=/tmp/t; mkdir -p "$T/bin" "$T/src"
@@ -170,6 +170,47 @@ oca_git_at "file://$T/up" v1 /tmp/t/co-tag && oca_git_at "file://$T/up" $sha2 /t
 EOF
 bash "$T/fake.sh" >/dev/null 2>&1
 check "9 oca_git_at fetches a tag and a commit" '[ "$(git -C "$T/co-tag" rev-parse HEAD 2>/dev/null)" = "$sha1" ] && [ "$(git -C "$T/co-sha" rev-parse HEAD 2>/dev/null)" = "$sha2" ]'
+
+# Hold one of apt's locks for a while, the way the automatic updates do right after first boot.
+hold_lock() { python3 -c "import fcntl,sys,time; f=open(sys.argv[1],'w'); fcntl.lockf(f,fcntl.LOCK_EX); time.sleep(int(sys.argv[2]))" "$1" "$2" & sleep 1; }
+
+# 10. Package installs wait for a busy apt lock instead of failing.
+reset_state
+make_fake <<'EOF'
+oca_apt_get update -qq
+EOF
+hold_lock /var/lib/apt/lists/lock 20; t0=$(date +%s)
+bash "$T/fake.sh" >/dev/null 2>&1; rc=$?; took=$(( $(date +%s) - t0 ))
+check "10 oca_apt_get waits for the package-list lock" '[ "$rc" -eq 0 ] && [ "$took" -ge 15 ]' "rc=$rc took=${took}s"
+wait
+reset_state
+make_fake <<'EOF'
+oca_apt_get -qqq -y install zip > /dev/null 2>&1
+EOF
+hold_lock /var/lib/dpkg/lock-frontend 20; t0=$(date +%s)
+bash "$T/fake.sh"; rc=$?; took=$(( $(date +%s) - t0 ))
+check "10b oca_apt_get waits for the dpkg lock" '[ "$rc" -eq 0 ] && [ "$took" -ge 15 ] && command -v zip >/dev/null' "rc=$rc took=${took}s"
+wait
+reset_state
+make_fake <<'EOF'
+oca_apt_get -y install no-such-package-oca > /dev/null 2>&1
+echo "rc=$?"
+EOF
+t0=$(date +%s); out=$(bash "$T/fake.sh" 2>&1); took=$(( $(date +%s) - t0 ))
+check "10c oca_apt_get reports a real failure at once" '[[ "$out" == *rc=100* ]] && [ "$took" -lt 30 ]' "out=$out took=${took}s"
+
+# 11. docker.sh reports a failed install (the Docker repository cannot be reached).
+REALPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+echo "127.0.0.1 download.docker.com" >> /etc/hosts
+out=$(PATH=$REALPATH bash /repo/docker.sh 2>&1); rc=$?
+check "11 docker.sh exits non-zero and says so when Docker cannot be installed" '[ "$rc" -ne 0 ] && [[ "$out" == *"could not be installed"* ]]' "rc=$rc out=$(echo "$out" | tail -2)"
+sed -i '/download.docker.com/d' /etc/hosts 2>/dev/null || { grep -v download.docker.com /etc/hosts > "$T/hosts"; cat "$T/hosts" > /etc/hosts; }
+
+# 12. docker.sh waits for a busy dpkg lock and ends with a working "docker compose".
+hold_lock /var/lib/dpkg/lock-frontend 30
+out=$(PATH=$REALPATH bash /repo/docker.sh 2>&1); rc=$?
+check "12 docker.sh installs Docker although the dpkg lock was busy" '[ "$rc" -eq 0 ] && PATH=$REALPATH docker compose version >/dev/null 2>&1' "rc=$rc out=$(echo "$out" | tail -2)"
+wait
 
 echo "common: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
