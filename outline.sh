@@ -208,6 +208,8 @@ read ADMIN_EMAIL
 
 echo -e ${BLU} "Creating Outline directories..." ${DEF}
 mkdir -p /opt/outline/data
+# The Outline container runs as user nodejs (uid 1001) and stores uploads here.
+chown 1001:1001 /opt/outline/data
 cd /opt/outline
 
 echo -e ${BLU} "Generating secrets..." ${DEF}
