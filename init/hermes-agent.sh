@@ -1,4 +1,30 @@
 #!/bin/bash
+# PetroSky: run once per VM. A later run only refreshes the hostname.
+ONECLICK_DONE=/var/lib/petrosky-oneclick.done
+ONECLICK_HASH='{$cloudInitScript.passwordHash}'
+ONECLICK_CARDS="$(for ONECLICK_N in /sys/class/net/*; do [ -e "$ONECLICK_N/device" ] && cat "$ONECLICK_N/address"; done 2>/dev/null)"
+ONECLICK_RAN=0
+for ONECLICK_M in $ONECLICK_CARDS; do
+    grep -qis -F "$ONECLICK_M" "$ONECLICK_DONE" && ONECLICK_RAN=1
+done
+if [ "$ONECLICK_RAN" = 0 ] && [ -n "$ONECLICK_HASH" ]; then
+    for ONECLICK_F in /var/lib/cloud/instances/*/user-data.txt; do
+        grep -qs 'PetroSky-Cloud/One-click-app' "$ONECLICK_F" || continue
+        grep -qs 'petrosky-oneclick.done' "$ONECLICK_F" && continue
+        ONECLICK_P="$(sed -n 's/^SERVICE_PASSWORD="\(.*\)"[[:space:]]*$/\1/p' "$ONECLICK_F" | head -n 1)"
+        [ -n "$ONECLICK_P" ] || continue
+        if printf '%s\n%s\n' "$ONECLICK_P" "$ONECLICK_HASH" | perl -e 'chomp(my $p = <STDIN>); chomp(my $h = <STDIN>); exit(crypt($p, $h) eq $h ? 0 : 1)'; then
+            ONECLICK_RAN=1
+            echo "$ONECLICK_CARDS" > "$ONECLICK_DONE"
+        fi
+    done
+    ONECLICK_P=
+fi
+if [ "$ONECLICK_RAN" = 1 ]; then
+    ONECLICK_DOMAIN='{$service.domain}'
+    [ -z "$ONECLICK_DOMAIN" ] || hostnamectl set-hostname "$ONECLICK_DOMAIN"
+    exit 0
+fi
 
 # Idempotency gate: cloud-init can re-run user-data on reboot. Skip bootstrap
 # only when the completed-install marker is backed by a real Hermes install.
@@ -61,9 +87,9 @@ fi
 STUB
 chmod +x /etc/profile.d/install.sh
 
-SERVICE_PASSWORD="{$service.password}"
+SERVICE_PASSWORD='{$cloudInitScript.passwordHash}'
 SERVICE_DOMAIN="{$service.domain}"
-CONFIG_PASSWORD="{$config.password}"
+CONFIG_PASSWORD=""
 CONFIG_USER="{$config.ciuser}"
 
 LLM_PROVIDER="{$params.customfields.llm_provider}"
@@ -91,15 +117,16 @@ elif [ -n "$SERVICE_PASSWORD" ] && [ "$SERVICE_PASSWORD" != "{service.password}"
     PASSWORD_TO_USE="$SERVICE_PASSWORD"
 fi
 if [ -n "$PASSWORD_TO_USE" ]; then
-    echo "root:$PASSWORD_TO_USE" | chpasswd > /dev/null 2>&1
+    echo "root:$PASSWORD_TO_USE" | chpasswd -e > /dev/null 2>&1
     echo "[$(date)] Root password set"
 fi
+[ -z "$PASSWORD_TO_USE" ] || echo "$ONECLICK_CARDS" > "$ONECLICK_DONE"
 
 # Optional additional sudo user
 if [ -n "$CONFIG_USER" ] && [ "$CONFIG_USER" != "{config.ciuser}" ] && [ "$CONFIG_USER" != "root" ]; then
     if [ -n "$PASSWORD_TO_USE" ]; then
         useradd -m -s /bin/bash "$CONFIG_USER" 2>/dev/null || true
-        echo "$CONFIG_USER:$PASSWORD_TO_USE" | chpasswd > /dev/null 2>&1
+        echo "$CONFIG_USER:$PASSWORD_TO_USE" | chpasswd -e > /dev/null 2>&1
         usermod -aG sudo "$CONFIG_USER"
         echo "[$(date)] Created sudo user: $CONFIG_USER"
     fi
