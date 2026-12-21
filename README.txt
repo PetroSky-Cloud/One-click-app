@@ -11,7 +11,7 @@ FOLDER STRUCTURE
 /lib/        Common block shared by all installers (lib/common.sh)
 /tools/      sync-common.sh (copy the common block into the installers),
              gen-init.sh (generate the cloud-init templates)
-/tests/      static.sh, common-test.sh, render-init.sh (run in CI), smoke/ (per-app test on a fresh VM)
+/tests/      static.sh, common-test.sh, retired-test.sh, render-init.sh (run in CI), smoke/ (per-app test on a fresh VM)
 
 HOW AN INSTALLER BEHAVES
 ------------------------
@@ -67,14 +67,14 @@ n8n:
   cd /opt/n8n && docker compose pull && docker compose up -d
 
 vaultwarden:
+  First check where your server keeps the data. Servers installed before 2026-01-28 use /vw-data/:
+  use the path this prints (on the left side of ":/data/") in the last command below.
+    docker inspect -f '{{range .Mounts}}{{.Source}}{{end}}' vaultwarden
   docker pull vaultwarden/server:latest
   docker stop vaultwarden && docker rm vaultwarden
   docker run -d --name vaultwarden --env DOMAIN="https://YOURDOMAIN" \
     -v /opt/vaultwarden/data/:/data/ --restart unless-stopped -p 127.0.0.1:8000:80 \
     vaultwarden/server:latest
-  Installed before 2026-02-19: the data is in /vw-data/ instead. Check which path your server uses
-  before you remove the container:
-    docker inspect -f '{{range .Mounts}}{{.Source}}{{end}}' vaultwarden
 
 uptime-kuma:
   cd /opt/uptime-kuma && docker compose pull && docker compose up -d
@@ -132,7 +132,7 @@ Always backup these before updates:
 App            Backup These
 -----------    ------------------------------------------
 n8n            /opt/n8n/.env, Docker volumes (db_storage, n8n_storage)
-vaultwarden    /opt/vaultwarden/data/ (installed before 2026-02-19: /vw-data/)
+vaultwarden    /opt/vaultwarden/data/ (installed before 2026-01-28: /vw-data/)
 pocketbase     /opt/pocketbase/pb_data/
 gitea          /opt/gitea/repos/, /opt/gitea/custom/, MySQL dump
 mattermost     /opt/mattermost/data/, PostgreSQL dump

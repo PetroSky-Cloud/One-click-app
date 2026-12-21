@@ -14,5 +14,7 @@ jobs:
         run: bash tests/static.sh
       - name: Common block tests
         run: if [ -f tests/common-test.sh ]; then bash tests/common-test.sh; fi
+      - name: Retired app tests
+        run: bash tests/retired-test.sh
       - name: Init template tests
         run: if [ -f tests/render-init.sh ]; then bash tests/render-init.sh; fi

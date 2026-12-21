@@ -25,9 +25,9 @@ fi
 
 # 3. Assertions added with each fix (one line per fix).
 
-# Every installer carries the common block, identical to lib/common.sh (hermes-agent.sh has its own framework).
+# Every installer carries the common block, identical to lib/common.sh (hermes-agent.sh has its own framework; flowise.sh and minio.sh are retired and install nothing).
 for f in *.sh; do
-    case "$f" in caddy.sh|docker.sh|hermes-agent.sh) continue ;; esac
+    case "$f" in caddy.sh|docker.sh|hermes-agent.sh|flowise.sh|minio.sh) continue ;; esac
     grep -q '^OCA_APP=' "$f" || note "$f: OCA_APP not set"
     grep -q '^OCA_APP_DIR=' "$f" || note "$f: OCA_APP_DIR not set"
     sed -n '/^# >>> oca-common/,/^# <<< oca-common/p' "$f" | cmp -s - lib/common.sh || note "$f: common block differs from lib/common.sh (run tools/sync-common.sh)"
@@ -64,13 +64,16 @@ grep -q 'docker compose -f compose' rocketchat.sh && note "rocketchat.sh: a comp
 grep -q 'upstream example secrets' supabase.sh || note "supabase.sh: the check for upstream example secrets is gone"
 grep -q -i 'insecure installation\|HTTP only' nextcloud.sh && note "nextcloud.sh: offers an installation without a domain (its setup refuses an IP address)"
 grep -q "'8081:3000'" typebot.sh && note "typebot.sh: viewer port published on all interfaces"
-grep -q -- '--no-start=true' appwrite.sh || note "appwrite.sh: the Appwrite installer is not told to leave the start to us (--no-start needs =true)"
-grep -q 'still holds example keys' appwrite.sh || note "appwrite.sh: the check for example keys is gone"
-grep -q -- '-v /vw-data/:/data/' README.txt && note "README.txt: Vaultwarden update command uses the data path of installs before 2026-02-19"
+grep -qE '^ +--http-port .* --no-start=true( |$)' appwrite.sh || note "appwrite.sh: the Appwrite installer is not told to leave the start to us (--no-start needs =true)"
+for v in OPENSSL_KEY_V1:AW_OPENSSL_KEY EXECUTOR_SECRET:AW_EXECUTOR_SECRET DB_PASS:AW_DB_PASS DB_ROOT_PASS:AW_DB_ROOT_PASS; do
+    grep -qx "set_env _APP_${v%%:*} \"\${${v#*:}}\"" appwrite.sh || note "appwrite.sh: _APP_${v%%:*} is not replaced by a generated value"
+done
+grep -A1 -E '^if grep -qE .*your-secret-key.*rootsecretpassword.* \.env; then$' appwrite.sh | grep -q '^ *oca_fail ' || note "appwrite.sh: the check for example keys is gone"
+grep -q -- '-v /vw-data/:/data/' README.txt && note "README.txt: Vaultwarden update command uses the data path of installs before 2026-01-28"
 grep -q 'calcom/cal.com:latest' calcom.sh && note "calcom.sh: follows the latest tag (the vendor publishes no newer image: name the version)"
 grep -q 'image: odoo:17' odoo.sh && note "odoo.sh: Odoo 17 (out of the vendor's support since 2026-09)"
 for f in flowise.sh minio.sh; do
-    grep -q 'docker\|oca_caddy\|oca_apt_get' <(sed '/^# >>> oca-common/,/^# <<< oca-common/d' "$f") && note "$f: a retired app installs something again"
+    grep -vE '^ *#' "$f" | grep -qE '(^|[;&|(]) *(docker|curl|wget|git|apt|apt-get|npm|bash|sh|systemctl) |oca_' && note "$f: a retired app installs something again"
 done
 # An install command piped into a filter loses its exit status: a failed install looks like success.
 grep -n -E '(npm|pip3?|apt-get|oca_apt_get|pnpm) (-[a-zA-Z-]+ )*install[^#]*\|[[:space:]]*(grep|head|tail)' *.sh | grep . && note "an install command is piped into grep/head/tail (its failure is hidden)"
