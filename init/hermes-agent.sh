@@ -1,7 +1,20 @@
 #!/bin/bash
-# PetroSky: run once per VM. A later run only refreshes the hostname.
+
+# >>> oca-run-once
+# Run once per VM. cloud-init starts this script again whenever the WHMCS module rewrites the user
+# data (package, hostname or password change); such a later run only refreshes the hostname.
+# "This VM" is the marker file below, which holds the VM's network card address: a VM cloned from an
+# image that ran a script before has another card and gets its own first run. A VM built with the
+# script text of before this block (no marker) counts when the password which that text set is the
+# service password. The marker is written further down, once the root password is set.
+# This block stands outside the literal section: no braces in it, Smarty reads them.
+IFS= read -r ONECLICK_HASH <<'OCA_VALUE_END'
+{$cloudInitScript.passwordHash}
+OCA_VALUE_END
+IFS= read -r ONECLICK_DOMAIN <<'OCA_VALUE_END'
+{$service.domain}
+OCA_VALUE_END
 ONECLICK_DONE=/var/lib/petrosky-oneclick.done
-ONECLICK_HASH='{$cloudInitScript.passwordHash}'
 ONECLICK_CARDS="$(for ONECLICK_N in /sys/class/net/*; do [ -e "$ONECLICK_N/device" ] && cat "$ONECLICK_N/address"; done 2>/dev/null)"
 ONECLICK_RAN=0
 for ONECLICK_M in $ONECLICK_CARDS; do
@@ -21,10 +34,10 @@ if [ "$ONECLICK_RAN" = 0 ] && [ -n "$ONECLICK_HASH" ]; then
     ONECLICK_P=
 fi
 if [ "$ONECLICK_RAN" = 1 ]; then
-    ONECLICK_DOMAIN='{$service.domain}'
     [ -z "$ONECLICK_DOMAIN" ] || hostnamectl set-hostname "$ONECLICK_DOMAIN"
     exit 0
 fi
+# <<< oca-run-once
 
 # Idempotency gate: cloud-init can re-run user-data on reboot. Skip bootstrap
 # only when the completed-install marker is backed by a real Hermes install.
@@ -51,15 +64,13 @@ apt-get install -y wget bash curl net-tools
 # 0-byte file that then "runs" as a no-op — the most confusing failure mode).
 WRAPPER_URL=https://raw.githubusercontent.com/PetroSky-Cloud/One-click-app/main/hermes-agent.sh
 for attempt in 1 2 3; do
-    wget -O /root/hermes-agent.sh "$WRAPPER_URL" && [ -s /root/hermes-agent.sh ] && break
+    wget --tries=1 --timeout=20 -O /root/hermes-agent.sh "$WRAPPER_URL" && [ -s /root/hermes-agent.sh ] && break
     echo "[init] wget attempt $attempt failed; retrying in 5s"
     sleep 5
 done
-if [ ! -s /root/hermes-agent.sh ]; then
-    echo "[init] FATAL: could not download $WRAPPER_URL" >&2
-    exit 1
-fi
-chmod +x /root/hermes-agent.sh
+# No exit when the download failed: the root password below must still be set,
+# and the first-login stub downloads the installer again.
+[ -s /root/hermes-agent.sh ] || echo "[init] WARNING: could not download $WRAPPER_URL; the first root login will retry"
 
 cat > /etc/profile.d/install.sh <<'STUB'
 # Hermes Agent first-boot stub. Runs the installer in a subshell so its
@@ -77,25 +88,41 @@ case $- in
 esac
 [ -t 0 ] || return 0 2>/dev/null || exit 0
 
-if [ -x /root/hermes-agent.sh ]; then
+[ -s /root/hermes-agent.sh ] || wget -q --tries=2 --timeout=15 -O /root/hermes-agent.sh https://raw.githubusercontent.com/PetroSky-Cloud/One-click-app/main/hermes-agent.sh
+if [ -s /root/hermes-agent.sh ]; then
     if bash /root/hermes-agent.sh; then
         rm -f /etc/profile.d/install.sh
     else
         echo "Hermes Agent installer failed. See /var/log/hermes-install.log, then open a new root shell to retry." >&2
     fi
+else
+    echo "The Hermes Agent installer could not be downloaded. Log in again to retry, or contact support."
 fi
 STUB
 chmod +x /etc/profile.d/install.sh
 
-SERVICE_PASSWORD='{$cloudInitScript.passwordHash}'
-SERVICE_DOMAIN="{$service.domain}"
-CONFIG_PASSWORD=""
-CONFIG_USER="{$config.ciuser}"
-
-LLM_PROVIDER="{$params.customfields.llm_provider}"
-LLM_API_KEY="{$params.customfields.llm_api_key}"
-TELEGRAM_BOT_TOKEN="{$params.customfields.telegram_bot_token}"
-SSH_KEYS="{$params.customfields.sshkeys}"
+# Values from WHMCS. Each is read through a quoted here-document, so the shell
+# interprets no character of it.
+# The service password arrives as a SHA-256 crypt hash (ONECLICK_HASH, read in the run-once block at
+# the top), so no readable password is left in the VM's cloud-init data. Never go back to the plain
+# service password value: since module 4.5.0 it renders empty, and the VM would get no root password.
+SERVICE_DOMAIN="$ONECLICK_DOMAIN"
+IFS= read -r CONFIG_USER <<'OCA_VALUE_END'
+{$config.ciuser}
+OCA_VALUE_END
+IFS= read -r LLM_PROVIDER <<'OCA_VALUE_END'
+{$params.customfields.llm_provider}
+OCA_VALUE_END
+IFS= read -r LLM_API_KEY <<'OCA_VALUE_END'
+{$params.customfields.llm_api_key}
+OCA_VALUE_END
+IFS= read -r TELEGRAM_BOT_TOKEN <<'OCA_VALUE_END'
+{$params.customfields.telegram_bot_token}
+OCA_VALUE_END
+SSH_KEYS=$(cat <<'OCA_VALUE_END'
+{$params.customfields.sshkeys}
+OCA_VALUE_END
+)
 
 {literal}
 set -euo pipefail
@@ -109,24 +136,21 @@ if [ -n "$SERVICE_DOMAIN" ] && [ "$SERVICE_DOMAIN" != "{service.domain}" ]; then
     echo "[$(date)] Hostname set to $SERVICE_DOMAIN"
 fi
 
-# Root password: prefer App Template password, fall back to service password
-PASSWORD_TO_USE=""
-if [ -n "$CONFIG_PASSWORD" ] && [ "$CONFIG_PASSWORD" != "{config.password}" ]; then
-    PASSWORD_TO_USE="$CONFIG_PASSWORD"
-elif [ -n "$SERVICE_PASSWORD" ] && [ "$SERVICE_PASSWORD" != "{service.password}" ]; then
-    PASSWORD_TO_USE="$SERVICE_PASSWORD"
-fi
-if [ -n "$PASSWORD_TO_USE" ]; then
-    echo "root:$PASSWORD_TO_USE" | chpasswd -e > /dev/null 2>&1
+# Root password: the service password, as a hash
+if [ -n "$ONECLICK_HASH" ]; then
+    printf '%s\n' "root:$ONECLICK_HASH" | chpasswd -e > /dev/null 2>&1
     echo "[$(date)] Root password set"
+    # The VM counts as done once the root password is set (see the run-once block at the top).
+    echo "$ONECLICK_CARDS" > "$ONECLICK_DONE"
+else
+    echo "[$(date)] WARNING: No password configured!"
 fi
-[ -z "$PASSWORD_TO_USE" ] || echo "$ONECLICK_CARDS" > "$ONECLICK_DONE"
 
 # Optional additional sudo user
 if [ -n "$CONFIG_USER" ] && [ "$CONFIG_USER" != "{config.ciuser}" ] && [ "$CONFIG_USER" != "root" ]; then
-    if [ -n "$PASSWORD_TO_USE" ]; then
+    if [ -n "$ONECLICK_HASH" ]; then
         useradd -m -s /bin/bash "$CONFIG_USER" 2>/dev/null || true
-        echo "$CONFIG_USER:$PASSWORD_TO_USE" | chpasswd -e > /dev/null 2>&1
+        printf '%s\n' "$CONFIG_USER:$ONECLICK_HASH" | chpasswd -e > /dev/null 2>&1
         usermod -aG sudo "$CONFIG_USER"
         echo "[$(date)] Created sudo user: $CONFIG_USER"
     fi

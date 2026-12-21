@@ -1,4 +1,168 @@
 #!/bin/bash
+OCA_APP=supabase
+OCA_APP_DIR=/opt/supabase-project
+# >>> oca-common (identical in every installer: edit lib/common.sh, then run tools/sync-common.sh)
+# Old templates load this file into the login shell from /etc/profile.d. Run it as a
+# separate process instead, for an interactive root login only, so nothing below can
+# end or change the customer's shell.
+if [ -n "${BASH_VERSION:-}" ] && [ -n "${BASH_SOURCE:-}" ] && [ "${BASH_SOURCE}" != "$0" ]; then
+    [ "$(id -u)" -eq 0 ] || return 0
+    case $- in *i*) ;; *) return 0 ;; esac
+    [ -t 0 ] || return 0
+    bash "${BASH_SOURCE}"
+    return $?
+fi
+
+# Piped into bash (curl ... | bash): standard input is this script, so every question below would be
+# answered with the next script line. Continue from a temporary file with the terminal as input.
+if [ -z "${BASH_SOURCE:-}" ] && [ ! -t 0 ] && { : < /dev/tty; } 2> /dev/null; then
+    oca_self=$(mktemp) || exit 1
+    { printf 'OCA_APP=%q\nOCA_APP_DIR=%q\n' "$OCA_APP" "${OCA_APP_DIR:-}"; cat; } > "$oca_self"
+    bash "$oca_self" < /dev/tty
+    oca_rc=$?
+    rm -f "$oca_self"
+    exit "$oca_rc"
+fi
+
+OCA_BASE_URL="${OCA_BASE_URL:-https://raw.githubusercontent.com/PetroSky-Cloud/One-click-app/main}"
+OCA_STATE=/var/lib/oca
+OCA_TRIGGER=/etc/profile.d/install.sh
+
+# Stop the installation with a message. The first-login trigger stays, so the next root login retries.
+oca_fail() {
+    echo -e "\e[31m ERROR: $* \e[0m" >&2
+    echo -e "\e[33m The installation did not finish. Log in again as root to retry. \e[0m" >&2
+    exit 1
+}
+
+# Print a secret: the stored one if this app already has it, otherwise the output of the given command, stored.
+# Keeps passwords stable when the installer runs again after an interruption.
+oca_secret() {
+    local name="$1" file="$OCA_STATE/$OCA_APP.secrets" value
+    shift
+    value=$(sed -n "s/^$name=//p" "$file" 2>/dev/null | head -n 1)
+    if [ -z "$value" ]; then
+        value=$("$@") || return 1
+        [ -n "$value" ] || return 1
+        ( umask 077; printf '%s=%s\n' "$name" "$value" >> "$file" )
+    fi
+    printf '%s\n' "$value"
+}
+
+# oca_secret_var <NAME> <command...>: oca_secret, stored in the shell variable NAME. Stops the
+# installation when no value could be generated: an empty password must never be used.
+oca_secret_var() {
+    local oca_value
+    oca_value=$(oca_secret "$@") || true
+    [ -n "$oca_value" ] || oca_fail "Could not generate the secret $1"
+    printf -v "$1" '%s' "$oca_value"
+}
+
+# Print this server's public IPv4. Falls back to the first local address; prints YOUR_SERVER_IP and returns 1 if none.
+oca_public_ip() {
+    local ip lookup
+    for lookup in "curl -4s --max-time 10 ifconfig.me" "curl -4s --max-time 10 icanhazip.com" "hostname -I"; do
+        ip=$($lookup 2>/dev/null | awk '{print $1; exit}')
+        if [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+            printf '%s\n' "$ip"
+            return 0
+        fi
+    done
+    echo "YOUR_SERVER_IP"
+    return 1
+}
+
+# apt-get that waits while another package job holds a lock (the automatic updates right after first boot).
+oca_apt_get() {
+    local try err rc
+    err=$(mktemp) || return 1
+    for try in $(seq 1 60); do
+        DEBIAN_FRONTEND=noninteractive LC_ALL=C apt-get -o DPkg::Lock::Timeout=600 "$@" 2> "$err"
+        rc=$?
+        cat "$err" >&2
+        if [ "$rc" -eq 0 ] || ! grep -q -i -E "could not get lock|unable to (acquire|lock)" "$err"; then
+            rm -f "$err"
+            return "$rc"
+        fi
+        sleep 10
+    done
+    rm -f "$err"
+    return 1
+}
+
+# Install Docker and stop the installation if it is not usable afterwards.
+oca_install_docker() {
+    curl -fsSL "$OCA_BASE_URL/docker.sh" | bash
+    docker compose version > /dev/null 2>&1 \
+        || oca_fail "Docker could not be installed. Details: /var/log/oca-docker-install.log"
+}
+
+# Set up the TLS proxy (caddy.sh <domain> <port> <upstream uses https>) and stop if it is not running
+# afterwards: behind a domain the app listens on 127.0.0.1 only and would be reachable from nowhere.
+oca_caddy() {
+    curl -fsSL "$OCA_BASE_URL/caddy.sh" | bash -s -- "$@"
+    systemctl is-active --quiet caddy.service || oca_fail "The TLS proxy (Caddy) could not be set up for $1"
+}
+
+# Restart a systemd service and stop if it is not running a few seconds later. (systemd reports
+# success as soon as the process was started, even when it exits at once.)
+oca_service_start() {
+    systemctl restart "$1" && sleep 5 && systemctl is-active --quiet "$1" \
+        || oca_fail "The service $1 did not start. Details: journalctl -u $1"
+}
+
+# oca_set_env <file> <KEY> <value>: replace the KEY= line or append it. Safe for any characters in the value.
+oca_set_env() {
+    local file="$1" tmp
+    if grep -q "^$2=" "$file" 2>/dev/null; then
+        tmp=$(mktemp) || return 1
+        K="$2" V="$3" awk 'index($0, ENVIRON["K"] "=") == 1 { print ENVIRON["K"] "=" ENVIRON["V"]; next } { print }' "$file" > "$tmp" \
+            && cat "$tmp" > "$file"
+        rm -f "$tmp"
+    else
+        printf '%s=%s\n' "$2" "$3" >> "$file"
+    fi
+}
+
+# oca_git_at <url> <tag or full commit id> <dir>: fetch exactly that version of an upstream repository.
+oca_git_at() {
+    [ -d "$3/.git" ] || git init -q "$3" || return 1
+    git -C "$3" fetch -q --depth 1 "$1" "$2" && git -C "$3" checkout -q -f FETCH_HEAD
+}
+
+# Mark the installation finished and remove the first-login trigger.
+oca_done() {
+    date -u +%FT%TZ > "$OCA_STATE/$OCA_APP.installed"
+    rm -f "$OCA_TRIGGER"
+}
+
+[ "$(id -u)" -eq 0 ] || { echo "Please run this installer as root." >&2; exit 1; }
+mkdir -p "$OCA_STATE" && chmod 700 "$OCA_STATE"
+
+# One run at a time (for example a second login while the first is still installing).
+oca_started_at() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'; }
+oca_lock="/run/oca-$OCA_APP.pid"
+if ! ( set -o noclobber; echo "$$ $(oca_started_at $$)" > "$oca_lock" ) 2> /dev/null; then
+    read -r oca_pid oca_since < "$oca_lock"
+    if [ -n "$oca_pid" ] && [ "$(oca_started_at "$oca_pid")" = "$oca_since" ]; then
+        echo "The $OCA_APP installer is already running in another session."
+        exit 0
+    fi
+    echo "$$ $(oca_started_at $$)" > "$oca_lock"
+fi
+trap 'rm -f "$oca_lock"' EXIT
+
+# Already installed: by this installer (marker), or before it kept state (app directory, no state file).
+if [ -f "$OCA_STATE/$OCA_APP.installed" ] \
+    || { [ -n "${OCA_APP_DIR:-}" ] && [ -e "$OCA_APP_DIR" ] && [ ! -f "$OCA_STATE/$OCA_APP.started" ]; }; then
+    echo "$OCA_APP is already installed on this server. See /root/README.txt."
+    echo "To install again from scratch, first remove the existing installation together with its data"
+    echo "(for Docker apps also the volumes: they hold the old passwords), then remove $OCA_STATE/$OCA_APP.*"
+    rm -f "$OCA_TRIGGER"
+    exit 0
+fi
+: > "$OCA_STATE/$OCA_APP.started"
+# <<< oca-common
 
 clear
 
@@ -9,10 +173,10 @@ YEL='\033[0;33m'
 DEF='\e[0m'
 
 echo -e ${GRN} "Installing system utils" ${DEF}
-apt-get update -qq
-apt-get -qqq -y install curl git uuid-runtime net-tools bind9-host openssl > /dev/null 2>&1
+oca_apt_get update -qq
+oca_apt_get -qqq -y install curl git uuid-runtime net-tools bind9-host openssl > /dev/null 2>&1
 
-MYIP=$(curl -4s --max-time 10 ifconfig.me 2>/dev/null || curl -4s --max-time 10 icanhazip.com 2>/dev/null)
+MYIP=$(oca_public_ip)
 
 validate_domain() {
     local domain=$1
@@ -54,17 +218,20 @@ while true; do
     fi
 done
 
-curl -s https://raw.githubusercontent.com/PetroSky-Cloud/One-click-app/main/docker.sh | bash
+oca_install_docker
 
 if [ "$DOMAIN" = "" ]; then
     echo "installing without certificates and proper TLS termination"
 else
-    curl -s https://raw.githubusercontent.com/PetroSky-Cloud/One-click-app/main/caddy.sh | bash -s -- $DOMAIN 8000 false
+    oca_caddy $DOMAIN 8000 false
 fi
 
 cd /opt
-rm -rf /opt/supabase
-git clone --depth 1 https://github.com/supabase/supabase
+# Fixed upstream version: this installer edits upstream's .env, whose layout changes between versions.
+# To move to a newer version: change the commit, run the smoke test (tests/smoke), then commit.
+SUPABASE_COMMIT=c7bb48539deccbf5adbbe1cc087e40823d456f5a
+oca_git_at https://github.com/supabase/supabase "$SUPABASE_COMMIT" /opt/supabase \
+    || oca_fail "Supabase could not be downloaded from GitHub"
 mkdir -p supabase-project
 cp -rf supabase/docker/* supabase-project
 cp supabase/docker/.env.example supabase-project/.env
@@ -72,15 +239,24 @@ cd supabase-project
 
 # Generate strong random credentials
 # POSTGRES_PASSWORD - any length is fine
-POSTGRES_PASSWORD=$(openssl rand -base64 32 | tr -d '/+=' | head -c 32)
+oca_secret_var POSTGRES_PASSWORD bash -c "openssl rand -base64 32 | tr -d '/+=' | head -c 32"
 # DASHBOARD_PASSWORD - for web login
-DASHBOARD_PASSWORD=$(openssl rand -base64 24 | tr -d '/+=' | head -c 24)
+oca_secret_var DASHBOARD_PASSWORD bash -c "openssl rand -base64 24 | tr -d '/+=' | head -c 24"
 # JWT_SECRET - minimum 32 chars, we use 64
-JWT_SECRET=$(openssl rand -hex 32)
+oca_secret_var JWT_SECRET openssl rand -hex 32
 # SECRET_KEY_BASE - for Rails encryption (128 hex chars)
-SECRET_KEY_BASE=$(openssl rand -hex 64)
+oca_secret_var SECRET_KEY_BASE openssl rand -hex 64
 # VAULT_ENC_KEY - MUST be exactly 32 characters for AES-256
-VAULT_ENC_KEY=$(openssl rand -hex 16)
+oca_secret_var VAULT_ENC_KEY openssl rand -hex 16
+# Further secrets that upstream's .env.example ships with published values.
+# REALTIME_DB_ENC_KEY must be exactly 16 characters; the others need 32 or more.
+oca_secret_var REALTIME_DB_ENC_KEY openssl rand -hex 8
+oca_secret_var PG_META_CRYPTO_KEY openssl rand -hex 24
+oca_secret_var LOGFLARE_PUBLIC_ACCESS_TOKEN openssl rand -hex 24
+oca_secret_var LOGFLARE_PRIVATE_ACCESS_TOKEN openssl rand -hex 24
+oca_secret_var S3_PROTOCOL_ACCESS_KEY_ID openssl rand -hex 16
+oca_secret_var S3_PROTOCOL_ACCESS_KEY_SECRET openssl rand -hex 32
+oca_secret_var MINIO_ROOT_PASSWORD openssl rand -hex 16
 
 # ANON_KEY / SERVICE_ROLE_KEY must be JWTs signed with the new JWT_SECRET
 # (the .env.example values are demo keys signed with the demo secret)
@@ -91,11 +267,11 @@ mint_jwt() {
     local hp="$(printf '{"alg":"HS256","typ":"JWT"}' | b64url).$(printf '{"role":"%s","iss":"supabase","iat":%s,"exp":%s}' "$1" "$iat" "$exp" | b64url)"
     printf '%s.%s' "$hp" "$(printf '%s' "$hp" | openssl dgst -sha256 -hmac "$JWT_SECRET" -binary | b64url)"
 }
-ANON_KEY=$(mint_jwt anon)
-SERVICE_ROLE_KEY=$(mint_jwt service_role)
+oca_secret_var ANON_KEY mint_jwt anon
+oca_secret_var SERVICE_ROLE_KEY mint_jwt service_role
 
 if [ -z "$MYIP" ]; then
-    MYIP=$(curl -4s --max-time 10 ifconfig.me 2>/dev/null || curl -4s --max-time 10 icanhazip.com 2>/dev/null || echo "YOUR_SERVER_IP")
+    MYIP=$(oca_public_ip)
 fi
 
 if [ -n "$DOMAIN" ]; then
@@ -105,24 +281,30 @@ else
 fi
 
 # Update .env with secure credentials
-sed -i "s/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=${POSTGRES_PASSWORD}/" .env
-sed -i "s/^DASHBOARD_PASSWORD=.*/DASHBOARD_PASSWORD=${DASHBOARD_PASSWORD}/" .env
-sed -i "s/^JWT_SECRET=.*/JWT_SECRET=${JWT_SECRET}/" .env
-sed -i "s/^SECRET_KEY_BASE=.*/SECRET_KEY_BASE=${SECRET_KEY_BASE}/" .env
-sed -i "s/^VAULT_ENC_KEY=.*/VAULT_ENC_KEY=${VAULT_ENC_KEY}/" .env
-sed -i "s|^ANON_KEY=.*|ANON_KEY=${ANON_KEY}|" .env
-sed -i "s|^SERVICE_ROLE_KEY=.*|SERVICE_ROLE_KEY=${SERVICE_ROLE_KEY}|" .env
-sed -i "s|^SITE_URL=.*|SITE_URL=${ACCESS_URL}|" .env
-sed -i "s|^API_EXTERNAL_URL=.*|API_EXTERNAL_URL=${ACCESS_URL}/auth/v1|" .env
-sed -i "s|^SUPABASE_PUBLIC_URL=.*|SUPABASE_PUBLIC_URL=${ACCESS_URL}|" .env
+for key in POSTGRES_PASSWORD DASHBOARD_PASSWORD JWT_SECRET SECRET_KEY_BASE VAULT_ENC_KEY ANON_KEY SERVICE_ROLE_KEY \
+           REALTIME_DB_ENC_KEY PG_META_CRYPTO_KEY LOGFLARE_PUBLIC_ACCESS_TOKEN LOGFLARE_PRIVATE_ACCESS_TOKEN \
+           S3_PROTOCOL_ACCESS_KEY_ID S3_PROTOCOL_ACCESS_KEY_SECRET MINIO_ROOT_PASSWORD; do
+    [ -n "${!key}" ] || oca_fail "Could not generate $key"
+    oca_set_env .env "$key" "${!key}"
+done
+oca_set_env .env SITE_URL "${ACCESS_URL}"
+oca_set_env .env API_EXTERNAL_URL "${ACCESS_URL}/auth/v1"
+oca_set_env .env SUPABASE_PUBLIC_URL "${ACCESS_URL}"
 
 # Behind Caddy TLS, keep Kong reachable only from localhost
+# Upstream's gateway port is API_GW_HTTP_PORT (older versions: KONG_HTTP_PORT); the first one set wins.
 if [ -n "$DOMAIN" ]; then
-    sed -i "s|^KONG_HTTP_PORT=.*|KONG_HTTP_PORT=127.0.0.1:8000|" .env
+    oca_set_env .env API_GW_HTTP_PORT 127.0.0.1:8000
+    oca_set_env .env KONG_HTTP_PORT 127.0.0.1:8000
+fi
+
+# Never start with a secret that upstream publishes in its example file.
+if grep -q -E "625729a08b95bf1b|850181e4652dd023|supabaserealtime|secret1234|your-super-secret|this_password_is_insecure|your-encryption-key|your-32-character|UpNVntn3cDxHJpq9" .env; then
+    oca_fail "The Supabase configuration still holds upstream example secrets (upstream changed its .env layout)"
 fi
 
 docker compose pull
-docker compose up -d
+docker compose up -d || oca_fail "supabase did not start (docker compose up failed)"
 
 echo -e ${BLU} "Waiting for Supabase services to start..." ${DEF}
 for i in $(seq 1 36); do
@@ -178,4 +360,4 @@ EOF
 echo -e "${BLU}README: /root/README.txt${DEF}"
 echo
 
-rm -f /etc/profile.d/install.sh
+oca_done
