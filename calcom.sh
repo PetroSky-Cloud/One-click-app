@@ -232,7 +232,9 @@ echo -e ${BLU} "Creating docker-compose.yml..." ${DEF}
 cat > /opt/calcom/docker-compose.yml << EOFCOMPOSE
 services:
   calcom:
-    image: calcom/cal.com:latest
+    # Named version: the last public image (2026-03-02). The vendor publishes no newer one,
+    # so "latest" would stay this image and hide that fact.
+    image: calcom/cal.com:v6.2.0
     container_name: calcom
     restart: unless-stopped
     ports:
