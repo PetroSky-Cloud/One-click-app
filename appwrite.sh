@@ -172,7 +172,7 @@ DEF='\e[0m'
 
 echo -e ${GRN} "Installing system utils" ${DEF}
 oca_apt_get update -qq
-oca_apt_get -qqq -y install curl net-tools bind9-host > /dev/null 2>&1
+oca_apt_get -qqq -y install curl net-tools bind9-host openssl > /dev/null 2>&1
 
 MYIP=$(oca_public_ip)
 
@@ -231,7 +231,7 @@ docker run --rm \
     --volume /opt/appwrite:/usr/src/code/appwrite:rw \
     --entrypoint="install" \
     appwrite/appwrite:1.9.5 \
-    --http-port 80 --https-port 443 --interactive=n --no-start \
+    --http-port 80 --https-port 443 --interactive=n --no-start=true \
     || oca_fail "The Appwrite installer failed"
 
 if [ -z "$MYIP" ]; then
@@ -260,6 +260,21 @@ set_env _APP_DOMAIN "${APP_DOMAIN}"
 set_env _APP_DOMAIN_TARGET_A "${MYIP}"
 if [ -n "$EMAIL" ]; then
     set_env _APP_SYSTEM_SECURITY_EMAIL_ADDRESS "${EMAIL}"
+fi
+
+# Appwrite's installer writes fixed example values for its internal keys and database passwords.
+# Replace them before the first start (the installer is told not to start anything: --no-start=true).
+# A retry after an interruption gets the same stored values.
+oca_secret_var AW_OPENSSL_KEY openssl rand -hex 32
+oca_secret_var AW_EXECUTOR_SECRET openssl rand -hex 32
+oca_secret_var AW_DB_PASS openssl rand -hex 16
+oca_secret_var AW_DB_ROOT_PASS openssl rand -hex 16
+set_env _APP_OPENSSL_KEY_V1 "${AW_OPENSSL_KEY}"
+set_env _APP_EXECUTOR_SECRET "${AW_EXECUTOR_SECRET}"
+set_env _APP_DB_PASS "${AW_DB_PASS}"
+set_env _APP_DB_ROOT_PASS "${AW_DB_ROOT_PASS}"
+if grep -qE '^_APP_(OPENSSL_KEY_V1|EXECUTOR_SECRET)="?(your-secret-key)?"?$|^_APP_DB_PASS="?(password)?"?$|^_APP_DB_ROOT_PASS="?(rootsecretpassword)?"?$' .env; then
+    oca_fail "The Appwrite configuration still holds example keys"
 fi
 
 echo -e ${BLU} "Starting Appwrite (this may take a few minutes)..." ${DEF}
