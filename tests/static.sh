@@ -64,6 +64,14 @@ grep -q 'docker compose -f compose' rocketchat.sh && note "rocketchat.sh: a comp
 grep -q 'upstream example secrets' supabase.sh || note "supabase.sh: the check for upstream example secrets is gone"
 grep -q -i 'insecure installation\|HTTP only' nextcloud.sh && note "nextcloud.sh: offers an installation without a domain (its setup refuses an IP address)"
 grep -q "'8081:3000'" typebot.sh && note "typebot.sh: viewer port published on all interfaces"
+grep -q -- '--no-start=true' appwrite.sh || note "appwrite.sh: the Appwrite installer is not told to leave the start to us (--no-start needs =true)"
+grep -q 'still holds example keys' appwrite.sh || note "appwrite.sh: the check for example keys is gone"
+grep -q -- '-v /vw-data/:/data/' README.txt && note "README.txt: Vaultwarden update command uses the data path of installs before 2026-02-19"
+grep -q 'calcom/cal.com:latest' calcom.sh && note "calcom.sh: follows the latest tag (the vendor publishes no newer image: name the version)"
+grep -q 'image: odoo:17' odoo.sh && note "odoo.sh: Odoo 17 (out of the vendor's support since 2026-09)"
+for f in flowise.sh minio.sh; do
+    grep -q 'docker\|oca_caddy\|oca_apt_get' <(sed '/^# >>> oca-common/,/^# <<< oca-common/d' "$f") && note "$f: a retired app installs something again"
+done
 # An install command piped into a filter loses its exit status: a failed install looks like success.
 grep -n -E '(npm|pip3?|apt-get|oca_apt_get|pnpm) (-[a-zA-Z-]+ )*install[^#]*\|[[:space:]]*(grep|head|tail)' *.sh | grep . && note "an install command is piped into grep/head/tail (its failure is hidden)"
 
