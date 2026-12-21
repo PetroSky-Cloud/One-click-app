@@ -45,7 +45,7 @@ AVAILABLE APPS
 App            Type              Port   Install Path         Data Location
 -----------    ---------------   ----   -----------------    -------------------
 n8n            Docker Compose    5678   /opt/n8n             Docker volumes
-vaultwarden    Docker            8000   /opt/vaultwarden     /vw-data/
+vaultwarden    Docker            8000   /opt/vaultwarden     /opt/vaultwarden/data/
 uptime-kuma    Docker Compose    3001   /opt/uptime-kuma     Docker volumes
 pocketbase     Binary+systemd    8090   /opt/pocketbase      /opt/pocketbase/pb_data
 gitea          Binary+systemd    3003   /opt/gitea           /opt/gitea/repos
@@ -70,8 +70,11 @@ vaultwarden:
   docker pull vaultwarden/server:latest
   docker stop vaultwarden && docker rm vaultwarden
   docker run -d --name vaultwarden --env DOMAIN="https://YOURDOMAIN" \
-    -v /vw-data/:/data/ --restart unless-stopped -p 127.0.0.1:8000:80 \
+    -v /opt/vaultwarden/data/:/data/ --restart unless-stopped -p 127.0.0.1:8000:80 \
     vaultwarden/server:latest
+  Installed before 2026-02-19: the data is in /vw-data/ instead. Check which path your server uses
+  before you remove the container:
+    docker inspect -f '{{range .Mounts}}{{.Source}}{{end}}' vaultwarden
 
 uptime-kuma:
   cd /opt/uptime-kuma && docker compose pull && docker compose up -d
@@ -129,7 +132,7 @@ Always backup these before updates:
 App            Backup These
 -----------    ------------------------------------------
 n8n            /opt/n8n/.env, Docker volumes (db_storage, n8n_storage)
-vaultwarden    /vw-data/
+vaultwarden    /opt/vaultwarden/data/ (installed before 2026-02-19: /vw-data/)
 pocketbase     /opt/pocketbase/pb_data/
 gitea          /opt/gitea/repos/, /opt/gitea/custom/, MySQL dump
 mattermost     /opt/mattermost/data/, PostgreSQL dump
