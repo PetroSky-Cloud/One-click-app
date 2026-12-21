@@ -249,7 +249,7 @@ echo -e ${BLU} "Creating docker-compose.yml..." ${DEF}
 cat > /opt/odoo/docker-compose.yml << EOFCOMPOSE
 services:
   odoo:
-    image: odoo:17
+    image: odoo:19
     container_name: odoo
     restart: unless-stopped
     ports:
@@ -381,7 +381,7 @@ Restore Database:
 Enterprise Edition:
   Replace image with your Enterprise image and add license
 
-Documentation: https://www.odoo.com/documentation/17.0/
+Documentation: https://www.odoo.com/documentation/19.0/
 
 Installed: $(date)
 EOF
