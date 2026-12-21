@@ -3,6 +3,7 @@
 # Run after editing the template or this table:  bash tools/gen-init.sh
 # Hand-written, not generated: init/hermes-agent.sh, init/setpassword.sh.
 # Optional per-app shell block: init/_extra-<app>.sh.in (inserted before the end of the script).
+# Run-once block: init/_run-once.sh.in (the same block stands in the two hand-written files; tests/static.sh compares).
 cd "$(dirname "$0")/.." || exit 1
 # app|display name|extra packages installed at boot
 while IFS='|' read -r app title extra; do
@@ -10,9 +11,10 @@ while IFS='|' read -r app title extra; do
     [ -f "$app.sh" ] || { echo "gen-init: no installer $app.sh" >&2; exit 1; }
     block=""
     [ -f "init/_extra-$app.sh.in" ] && block=$'\n'"$(cat "init/_extra-$app.sh.in")"$'\n'
-    APP="$app" TITLE="$title" EXTRA="$extra" BLOCK="$block" awk '
+    APP="$app" TITLE="$title" EXTRA="$extra" BLOCK="$block" RUN_ONCE="$(cat init/_run-once.sh.in)" awk '
         { gsub(/@APP@/, ENVIRON["APP"]); gsub(/@TITLE@/, ENVIRON["TITLE"]); gsub(/@EXTRA_PACKAGES@/, ENVIRON["EXTRA"]) }
         /^@EXTRA_BLOCK@$/ { printf "%s", ENVIRON["BLOCK"]; next }
+        /^@RUN_ONCE@$/ { print ENVIRON["RUN_ONCE"]; next }
         { print }
     ' init/_standard.sh.in > "init/$app.sh"
 done <<'TABLE'

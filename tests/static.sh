@@ -45,6 +45,13 @@ grep -l '="{\$' init/*.sh 2>/dev/null | while read -r f; do echo "FAIL: $f: WHMC
 cp -r init "$tmp/init-before" && bash tools/gen-init.sh && diff -rq init "$tmp/init-before" > "$tmp/gen" 2>&1 \
     || { cat "$tmp/gen"; cp "$tmp"/init-before/*.sh init/; note "init/*.sh differ from the generator output (run tools/gen-init.sh and commit)"; }
 [ -e init/stirling-pdf-test.sh ] && note "init/stirling-pdf-test.sh is back (old-style test template)"
+# The root password arrives as a hash only, and every template carries the same run-once block.
+grep -l '{\$service\.password}\|{\$config\.password}' init/*.sh init/*.in 2>/dev/null | while read -r f; do echo "FAIL: $f: takes a plain password value (since module 4.5.0 the service password renders empty: VM without root password)"; done | grep . && fail=1
+for f in init/*.sh; do
+    sed -n '/^# >>> oca-run-once/,/^# <<< oca-run-once/p' "$f" | cmp -s - init/_run-once.sh.in || note "$f: run-once block differs from init/_run-once.sh.in"
+    grep 'chpasswd' "$f" | grep -v 'chpasswd -e' | grep -q . && note "$f: chpasswd without -e (the password arrives as a hash)"
+    grep -q '^    echo "\$ONECLICK_CARDS" > "\$ONECLICK_DONE"$' "$f" || note "$f: the VM is not marked as done after the root password is set"
+done
 
 # Fixes that must not come back.
 grep -q 'unzip -q jitsi.zip' jitsi.sh && note "jitsi.sh: unzip asks before overwriting on a second run (use -qo)"

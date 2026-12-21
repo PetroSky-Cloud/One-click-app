@@ -1,0 +1,38 @@
+# >>> oca-run-once
+# Run once per VM. cloud-init starts this script again whenever the WHMCS module rewrites the user
+# data (package, hostname or password change); such a later run only refreshes the hostname.
+# "This VM" is the marker file below, which holds the VM's network card address: a VM cloned from an
+# image that ran a script before has another card and gets its own first run. A VM built with the
+# script text of before this block (no marker) counts when the password which that text set is the
+# service password. The marker is written further down, once the root password is set.
+# This block stands outside the literal section: no braces in it, Smarty reads them.
+IFS= read -r ONECLICK_HASH <<'OCA_VALUE_END'
+{$cloudInitScript.passwordHash}
+OCA_VALUE_END
+IFS= read -r ONECLICK_DOMAIN <<'OCA_VALUE_END'
+{$service.domain}
+OCA_VALUE_END
+ONECLICK_DONE=/var/lib/petrosky-oneclick.done
+ONECLICK_CARDS="$(for ONECLICK_N in /sys/class/net/*; do [ -e "$ONECLICK_N/device" ] && cat "$ONECLICK_N/address"; done 2>/dev/null)"
+ONECLICK_RAN=0
+for ONECLICK_M in $ONECLICK_CARDS; do
+    grep -qis -F "$ONECLICK_M" "$ONECLICK_DONE" && ONECLICK_RAN=1
+done
+if [ "$ONECLICK_RAN" = 0 ] && [ -n "$ONECLICK_HASH" ]; then
+    for ONECLICK_F in /var/lib/cloud/instances/*/user-data.txt; do
+        grep -qs 'PetroSky-Cloud/One-click-app' "$ONECLICK_F" || continue
+        grep -qs 'petrosky-oneclick.done' "$ONECLICK_F" && continue
+        ONECLICK_P="$(sed -n 's/^SERVICE_PASSWORD="\(.*\)"[[:space:]]*$/\1/p' "$ONECLICK_F" | head -n 1)"
+        [ -n "$ONECLICK_P" ] || continue
+        if printf '%s\n%s\n' "$ONECLICK_P" "$ONECLICK_HASH" | perl -e 'chomp(my $p = <STDIN>); chomp(my $h = <STDIN>); exit(crypt($p, $h) eq $h ? 0 : 1)'; then
+            ONECLICK_RAN=1
+            echo "$ONECLICK_CARDS" > "$ONECLICK_DONE"
+        fi
+    done
+    ONECLICK_P=
+fi
+if [ "$ONECLICK_RAN" = 1 ]; then
+    [ -z "$ONECLICK_DOMAIN" ] || hostnamectl set-hostname "$ONECLICK_DOMAIN"
+    exit 0
+fi
+# <<< oca-run-once
